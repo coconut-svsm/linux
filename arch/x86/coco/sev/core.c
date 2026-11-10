@@ -1187,13 +1187,15 @@ static pgd_t *svsm_vmpl1_pgd(struct mm_struct *mm)
 	return mm->pgd;
 }
 
-static void mirror_kernel_half_to_vmpl1_pgd(struct mm_struct *mm,
-					     pgd_t *vmpl1_pgd)
+static int mirror_kernel_half_to_vmpl1_pgd(struct mm_struct *mm,
+					    pgd_t *vmpl1_pgd)
 {
+	bool restrict_upper = READ_ONCE(mm->deko_exec_span) &&
+			      current->is_monitored;
 	unsigned int index;
 
 	if (vmpl1_pgd == mm->pgd)
-		return;
+		return 0;
 
 	/*
 	 * The PTI root is used as Linux's VMPL1 execution root.  Keep its lower
@@ -1204,10 +1206,45 @@ static void mirror_kernel_half_to_vmpl1_pgd(struct mm_struct *mm,
 	 */
 	for (index = PTRS_PER_PGD / 2; index < PTRS_PER_PGD; index++) {
 		pgd_t entry = READ_ONCE(mm->pgd[index]);
+		pgd_t old = READ_ONCE(vmpl1_pgd[index]);
+		pgdval_t expected = pgd_val(entry);
 
-		if (pgd_val(READ_ONCE(vmpl1_pgd[index])) != pgd_val(entry))
-			set_pgd(&vmpl1_pgd[index], entry);
+		/*
+		 * VMPL0 deliberately clears USER from every present upper-half
+		 * entry after locking the Linux-owned PTI root.  Reconstruct that
+		 * canonical value here instead of trying to restore the kernel
+		 * root's USER bit into the RMP-locked page on the next launch.
+		 * Set ACCESSED before the first lock for the same reason: hardware
+		 * must never need to update a frozen root entry.
+		 */
+		if (restrict_upper && (expected & _PAGE_PRESENT))
+			expected = (expected | _PAGE_ACCESSED) & ~_PAGE_USER;
+
+		if (pgd_val(old) == expected)
+			continue;
+
+		/*
+		 * Once the task is monitored, the only permitted normalization is
+		 * clearing USER from an otherwise identical entry before VMPL0's
+		 * initial lock.  A new frame, permission, or topology difference is
+		 * a contract violation; return an error without touching a root that
+		 * may already be RMP-locked.
+		 */
+		if (restrict_upper &&
+		    ((pgd_val(old) ^ expected) != _PAGE_USER ||
+		     !(pgd_val(old) & _PAGE_USER))) {
+			pr_err("SVSM: refusing unexpected monitored PTI upper-root change pid=%d index=%u old=%#llx expected=%#llx kernel=%#llx\n",
+			       current->pid, index,
+			       (unsigned long long)pgd_val(old),
+			       (unsigned long long)expected,
+			       (unsigned long long)pgd_val(entry));
+			return -EPERM;
+		}
+
+		set_pgd(&vmpl1_pgd[index], __pgd(expected));
 	}
+
+	return 0;
 }
 
 static int map_vmpl1_percpu_in_pgd(pgd_t *pgd_base)
@@ -1289,6 +1326,37 @@ int svsm_deko_load_policy(u32 domain_id, const void *buf, u64 len)
 }
 EXPORT_SYMBOL_GPL(svsm_deko_load_policy);
 
+int svsm_deko_bench_probes(void *buf, u64 len)
+{
+	struct svsm_deko_bench_probe_control *req;
+	struct svsm_call call = { 0 };
+	phys_addr_t req_pa;
+	unsigned long flags;
+	int ret = 0;
+
+	if (!buf || len != sizeof(*req))
+		return -EINVAL;
+	BUILD_BUG_ON(sizeof(*req) > sizeof(((struct svsm_ca *)0)->svsm_buffer));
+
+	local_irq_save(flags);
+	req = (struct svsm_deko_bench_probe_control *)
+		svsm_get_caa()->svsm_buffer;
+	req_pa = svsm_get_caa_pa() + offsetof(struct svsm_ca, svsm_buffer);
+	memcpy(req, buf, sizeof(*req));
+
+	call.caa = svsm_get_caa();
+	call.r9 = req_pa;
+	call.rax = SVSM_EXTEND_CALL(SVSM_EXTEND_BENCH_PROBES);
+
+	if (svsm_perform_call_protocol(&call))
+		ret = -EOPNOTSUPP;
+	else
+		memcpy(buf, req, sizeof(*req));
+	local_irq_restore(flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(svsm_deko_bench_probes);
+
 static void make_va_decrypted_in_pgd(pgd_t *pgd_base, unsigned long va)
 {
 	pgd_t *pgd;
@@ -1354,7 +1422,9 @@ int svsm_prepare_vmpl1_current_mm(struct mm_struct *mm)
 	if (!mm)
 		return -EINVAL;
 	vmpl1_pgd = svsm_vmpl1_pgd(mm);
-	mirror_kernel_half_to_vmpl1_pgd(mm, vmpl1_pgd);
+	ret = mirror_kernel_half_to_vmpl1_pgd(mm, vmpl1_pgd);
+	if (ret)
+		return ret;
 
 	for (i = 0; i < map_count; i++) {
 		struct svsm_map_ifc_single_req *map = &svsm_vmpl1_global_maps[i];

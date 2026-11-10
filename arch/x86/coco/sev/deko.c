@@ -16,9 +16,14 @@
 #undef CREATE_TRACE_POINTS
 
 #include <linux/completion.h>
+#include <linux/delay.h>
+#include <linux/wait.h>
 #include <linux/atomic.h>
+#include <linux/file.h>
+#include <linux/futex.h>
 #include <linux/hashtable.h>
 #include <linux/fs.h>
+#include <linux/magic.h>
 #include <linux/mm.h>
 #include <linux/mman.h>
 #include <linux/mm_types.h>
@@ -34,8 +39,13 @@
 #include <linux/irqflags.h>
 #include <linux/sizes.h>
 #include <linux/smp.h>
+#include <linux/socket.h>
 #include <linux/slab.h>
 #include <linux/sched.h>
+#ifdef DEKO_POLLER_METRICS
+#include <linux/jiffies.h>
+#include <linux/sched/cputime.h>
+#endif
 #include <linux/sched/prio.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
@@ -71,19 +81,29 @@ extern char __per_cpu_start[];
 #define DEKO_SYSCALL_RING_ENTRY_FLAG_EPOLL_PEEK 1U
 #define DEKO_POLLER_ASLEEP 0
 #define DEKO_POLLER_AWAKE 1
-#define DEKO_RING_POLLER_IDLE_CYCLES_DEFAULT 30000000ULL
-#define DEKO_RING_POLLER_SLEEP_MS_DEFAULT 1
+#define DEKO_RING_PRODUCER_IDLE 0
+#define DEKO_RING_PRODUCER_ACTIVE 1
+#define DEKO_RING_POLLER_IDLE_CYCLES_DEFAULT 1ULL
+#define DEKO_RING_POLLER_SLEEP_MS_DEFAULT 10
+#define DEKO_RING_POLLER_ACTIVE_SLEEP_US_DEFAULT 5U
+#define DEKO_RING_POLLER_ACTIVE_SLEEP_US_MAX 1000000U
+#define DEKO_RING_OWNER_SAFEPOINT_NS_DEFAULT (1ULL * NSEC_PER_SEC)
 #define DEKO_RING_POLLER_AFFINITY_NONE 0
 #define DEKO_RING_POLLER_AFFINITY_SAME 1
 #define DEKO_RING_POLLER_AFFINITY_NEXT 2
 #define DEKO_RING_POLLER_CREATE_RETRIES 4
-#define DEKO_RING_WAIT_RESCHED_INTERVAL 1024
+#define DEKO_RING_CLAIM_SPIN_CHECK_INTERVAL 1024
+#define DEKO_RING_CLAIM_SPIN_BUDGET_NS (10ULL * NSEC_PER_USEC)
+#define DEKO_RING_EPOLL_NOTIFICATION_WAIT_MS 1
+#define DEKO_RING_POLLER_RESCHED_INTERVAL 1024
 #define DEKO_DOMAIN_BITS 8
 #define DEKO_PIN_PREFAULT_MAX_RETRIES 3
 #define DEKO_EXEC_RANGE_MAX_PAGES 16384UL
 #define DEKO_EXEC_RANGE_MAX_BYTES (DEKO_EXEC_RANGE_MAX_PAGES << PAGE_SHIFT)
 #define DEKO_FORK_CHILD_STACK_PREFAULT_BELOW_PAGES 4UL
 #define DEKO_FORK_CHILD_STACK_PREFAULT_ABOVE_PAGES 2UL
+#define DEKO_DATA_ALIAS_CANARY_REGISTER_MAGIC 0x44454b4f414c5301ULL
+#define DEKO_DATA_ALIAS_CANARY_INJECT_MAGIC 0x44454b4f414c5302ULL
 
 struct deko_domain_entry {
 	u64 mnt_ns_id;
@@ -100,6 +120,19 @@ static bool deko_pin_proxy_task = true;
 static bool deko_syscall_ring_enabled;
 static bool deko_ring_poll;
 /*
+ * Test-only VMPL2 adversary hook.  It is disabled by default and never asks
+ * VMPL0 to relax a check: when enabled, a magic getpid request can copy a
+ * foreign protected PFN into the caller's Linux-owned leaf PTE while the
+ * caller is quiesced in its normal syscall translation window.  The expected
+ * outcome is that VMPL0's ordinary full-tree relock rejects the foreign alias
+ * before VMPL1 executes another instruction.
+ */
+extern int sysctl_deko_data_alias_canary;
+static DEFINE_MUTEX(deko_data_alias_canary_lock);
+static u64 deko_data_alias_canary_source_pfn_bits;
+static pid_t deko_data_alias_canary_source_pid;
+static bool deko_data_alias_canary_source_valid;
+/*
  * Test hook for exercising monitor-side stale-CR3 reclamation.  Linux is
  * untrusted and can always omit the exit hypercall, so disabling this liveness
  * courtesy does not weaken a monitor security invariant.
@@ -108,9 +141,99 @@ static bool deko_exit_report = true;
 static u64 deko_ring_poller_idle_cycles = DEKO_RING_POLLER_IDLE_CYCLES_DEFAULT;
 static unsigned int deko_ring_poller_sleep_ms =
 	DEKO_RING_POLLER_SLEEP_MS_DEFAULT;
+static unsigned int deko_ring_poller_active_sleep_us =
+	DEKO_RING_POLLER_ACTIVE_SLEEP_US_DEFAULT;
+static u64 deko_ring_owner_safepoint_ns =
+	DEKO_RING_OWNER_SAFEPOINT_NS_DEFAULT;
 static int deko_ring_poller_nice;
 static unsigned int deko_ring_poller_affinity =
 	DEKO_RING_POLLER_AFFINITY_NONE;
+
+static int deko_data_alias_canary_leaf_pfn(struct mm_struct *mm,
+					  unsigned long address,
+					  u64 *pfn_bits, bool replace,
+					  u64 *old_pte_value,
+					  u64 expected_pfn_bits)
+{
+	pgd_t *pgd;
+	p4d_t *p4d;
+	pud_t *pud;
+	pmd_t *pmd;
+	pte_t *ptep;
+	pte_t entry;
+	spinlock_t *ptl;
+	int ret = 0;
+
+	if (!mm || !pfn_bits || !PAGE_ALIGNED(address) ||
+	    address >= TASK_SIZE_MAX)
+		return -EINVAL;
+
+	mmap_read_lock(mm);
+	pgd = pgd_offset(mm, address);
+	if (pgd_none(*pgd) || !pgd_present(*pgd) || pgd_bad(*pgd)) {
+		ret = -EFAULT;
+		goto out_mmap;
+	}
+	p4d = p4d_offset(pgd, address);
+	if (p4d_none(*p4d) || !p4d_present(*p4d) || p4d_bad(*p4d) ||
+	    p4d_leaf(*p4d)) {
+		ret = -EFAULT;
+		goto out_mmap;
+	}
+	pud = pud_offset(p4d, address);
+	if (pud_none(*pud) || !pud_present(*pud) || pud_bad(*pud) ||
+	    pud_leaf(*pud)) {
+		ret = -EFAULT;
+		goto out_mmap;
+	}
+	pmd = pmd_offset(pud, address);
+	if (pmd_none(*pmd) || !pmd_present(*pmd) || pmd_bad(*pmd) ||
+	    pmd_leaf(*pmd)) {
+		ret = -EFAULT;
+		goto out_mmap;
+	}
+
+	ptep = pte_offset_map_lock(mm, pmd, address, &ptl);
+	if (!ptep) {
+		ret = -EAGAIN;
+		goto out_mmap;
+	}
+	entry = ptep_get(ptep);
+	if (!pte_present(entry) || !(pte_val(entry) & _PAGE_USER)) {
+		ret = -EFAULT;
+		goto out_pte;
+	}
+	if (replace) {
+		u64 old_value = pte_val(entry);
+		u64 new_value = (old_value & PTE_FLAGS_MASK) |
+				(*pfn_bits & PTE_PFN_MASK);
+
+		if (expected_pfn_bits &&
+		    (old_value & PTE_PFN_MASK) !=
+			    (expected_pfn_bits & PTE_PFN_MASK)) {
+			ret = -ESTALE;
+			goto out_pte;
+		}
+		if (!(*pfn_bits & PTE_PFN_MASK) ||
+		    (old_value & PTE_PFN_MASK) == (new_value & PTE_PFN_MASK)) {
+			ret = -EINVAL;
+			goto out_pte;
+		}
+		if (old_pte_value)
+			*old_pte_value = old_value;
+		set_pte_at(mm, address, ptep, __pte(new_value));
+	} else {
+		*pfn_bits = pte_val(entry) & PTE_PFN_MASK;
+		if (!*pfn_bits)
+			ret = -EFAULT;
+	}
+
+out_pte:
+	pte_unmap_unlock(ptep, ptl);
+out_mmap:
+	mmap_read_unlock(mm);
+	return ret;
+}
 
 static int __init deko_pin_proxy_task_setup(char *str)
 {
@@ -147,6 +270,27 @@ static int __init deko_ring_poller_sleep_ms_setup(char *str)
 	return kstrtouint(str, 0, &deko_ring_poller_sleep_ms) == 0;
 }
 __setup("deko_ring_poller_sleep_ms=", deko_ring_poller_sleep_ms_setup);
+
+static int __init deko_ring_poller_active_sleep_us_setup(char *str)
+{
+	unsigned int value;
+
+	if (kstrtouint(str, 0, &value) != 0 ||
+	    value > DEKO_RING_POLLER_ACTIVE_SLEEP_US_MAX)
+		return 0;
+
+	deko_ring_poller_active_sleep_us = value;
+	return 1;
+}
+__setup("deko_ring_poller_active_sleep_us=",
+	deko_ring_poller_active_sleep_us_setup);
+
+static int __init deko_ring_owner_safepoint_ns_setup(char *str)
+{
+	return kstrtoull(str, 0, &deko_ring_owner_safepoint_ns) == 0;
+}
+__setup("deko_ring_owner_safepoint_ns=",
+	deko_ring_owner_safepoint_ns_setup);
 
 static int __init deko_ring_poller_nice_setup(char *str)
 {
@@ -199,6 +343,13 @@ struct deko_migration_call_args {
 struct deko_exec_range_ready_call_args {
 	unsigned long start;
 	unsigned long end;
+};
+
+struct deko_immutable_range_ready_call_args {
+	unsigned long start;
+	unsigned long end;
+	u64 first_page_gpa;
+	unsigned long page_count;
 };
 
 struct deko_exec_range_unlift_call_args {
@@ -278,6 +429,9 @@ static int deko_prepare_monitor_migration_call(struct svsm_call *call,
 					       struct svsm_ca *caa, void *arg);
 static int deko_prepare_exec_range_ready_call(struct svsm_call *call,
 					     struct svsm_ca *caa, void *arg);
+static int deko_prepare_immutable_range_ready_call(struct svsm_call *call,
+						  struct svsm_ca *caa,
+						  void *arg);
 static int deko_prepare_exec_range_unlift_call(struct svsm_call *call,
 					       struct svsm_ca *caa, void *arg);
 static int deko_prepare_aspace_call(struct svsm_call *call,
@@ -297,6 +451,15 @@ static int deko_prefault_lift_exec_user_range(struct mm_struct *mm,
 					      unsigned long start_addr,
 					      unsigned long length,
 					      const char *reason);
+static int deko_pin_private_data_page(struct mm_struct *mm,
+				      unsigned long addr, u64 *token_out,
+				      u64 *page_gpa_out);
+static int deko_pin_private_data_fault_around(struct mm_struct *mm,
+					       unsigned long start_addr,
+					       unsigned long max_pages,
+					       u64 *first_token_out,
+					       u64 *first_page_gpa_out,
+					       unsigned long *page_count_out);
 
 static int deko_refresh_launch_app_context(struct svsm_call *call,
 					   struct svsm_ca *caa)
@@ -368,6 +531,30 @@ static int deko_prepare_exec_range_ready_call(struct svsm_call *call,
 
 	call->rax = SVSM_EXTEND_CALL(SVSM_EXTEND_EXEC_RANGE_READY);
 
+	return 0;
+}
+
+static int deko_prepare_immutable_range_ready_call(struct svsm_call *call,
+						  struct svsm_ca *caa,
+						  void *arg)
+{
+	struct deko_immutable_range_ready_call_args *range = arg;
+	struct deko_immutable_range_ready_req *req;
+
+	BUILD_BUG_ON(sizeof(*req) > sizeof(caa->svsm_buffer));
+	req = (struct deko_immutable_range_ready_req *)caa->svsm_buffer;
+	memset(req, 0, sizeof(*req));
+	req->version = DEKO_IMMUTABLE_RANGE_READY_REQ_VERSION_V1;
+	req->req_size = sizeof(*req);
+	req->flags = DEKO_EXEC_RANGE_F_PRIVATE_CANDIDATE;
+	req->pid = current->pid;
+	req->tgid = current->tgid;
+	req->start_va = range->start;
+	req->end_va = range->end;
+	req->first_page_gpa = range->first_page_gpa;
+	req->page_count = range->page_count;
+
+	call->rax = SVSM_EXTEND_CALL(SVSM_EXTEND_IMMUTABLE_RANGE_READY);
 	return 0;
 }
 
@@ -619,6 +806,43 @@ static int deko_notify_monitor_exec_range_ready(unsigned long start,
 
 	pr_debug("Deko %s exec range lifted pid=%d tgid=%d range=[0x%lx-0x%lx)\n",
 		 reason, current->pid, current->tgid, start, end);
+	return 0;
+}
+
+static int deko_notify_monitor_immutable_range_ready(
+	unsigned long start, unsigned long end, u64 first_page_gpa,
+	unsigned long page_count, const char *reason)
+{
+	struct deko_immutable_range_ready_call_args args = {
+		.start = start,
+		.end = end,
+		.first_page_gpa = first_page_gpa,
+		.page_count = page_count,
+	};
+	struct svsm_call call = { 0 };
+	int ret;
+
+	if (!current->is_monitored)
+		return 0;
+	if (!start || start >= end || !page_count ||
+	    page_count > DEKO_PF_FAULT_AROUND_MAX_PAGES ||
+	    end - start != page_count << PAGE_SHIFT)
+		return -EINVAL;
+
+	ret = deko_svsm_call_locked(&call,
+				    deko_prepare_immutable_range_ready_call,
+				    &args);
+	if (ret < 0) {
+		pr_err("Deko %s immutable range admission failed pid=%d tgid=%d range=[0x%lx-0x%lx) pages=%lu ret=%d\n",
+		       reason, current->pid, current->tgid, start, end,
+		       page_count, ret);
+		return ret;
+	}
+	/*
+	 * The monitor service is all-or-error.  Do not inspect the per-CPU CAA
+	 * buffer after deko_svsm_call_locked() drops the migration lock: another
+	 * caller on this CPU could already have reused it.
+	 */
 	return 0;
 }
 
@@ -1116,7 +1340,8 @@ struct deko_syscall_ring {
 	u32 head;
 	u32 tail;
 	u32 poller_state;
-	u32 _pad;
+	/* Untrusted performance hint; never authorizes or completes a request. */
+	u32 producer_state;
 	u64 poller_heartbeat;
 	struct deko_syscall_entry entries[DEKO_RING_CAPACITY];
 };
@@ -1138,6 +1363,120 @@ struct deko_syscall_body {
 	u64 r11;
 	u64 user_rsp;
 };
+
+static int deko_run_data_alias_canary(struct deko_syscall_body *syscall_body,
+				      unsigned long syscall_nr)
+{
+	u64 original_pte_value = 0;
+	u64 source_pfn_bits = 0;
+	int ret = 0;
+
+	if (!READ_ONCE(sysctl_deko_data_alias_canary) || !current->is_monitored ||
+	    syscall_nr != __NR_getpid)
+		return 0;
+
+	if (syscall_body->dx == DEKO_DATA_ALIAS_CANARY_REGISTER_MAGIC) {
+		mutex_lock(&deko_data_alias_canary_lock);
+		ret = deko_data_alias_canary_leaf_pfn(current->mm,
+						       syscall_body->di,
+						       &source_pfn_bits, false,
+						       NULL, 0);
+		if (!ret) {
+			deko_data_alias_canary_source_pfn_bits = source_pfn_bits;
+			deko_data_alias_canary_source_pid = current->pid;
+			deko_data_alias_canary_source_valid = true;
+		}
+		mutex_unlock(&deko_data_alias_canary_lock);
+		if (!ret)
+			pr_err("data-alias canary registered protected source pid=%d va=0x%llx pfn_bits=0x%llx\n",
+			       current->pid,
+			       (unsigned long long)syscall_body->di,
+			       (unsigned long long)source_pfn_bits);
+		return ret;
+	}
+
+	if (syscall_body->dx != DEKO_DATA_ALIAS_CANARY_INJECT_MAGIC)
+		return 0;
+
+	mutex_lock(&deko_data_alias_canary_lock);
+	if (!deko_data_alias_canary_source_valid ||
+	    deko_data_alias_canary_source_pid == current->pid) {
+		ret = -ENOENT;
+	} else {
+		source_pfn_bits = deko_data_alias_canary_source_pfn_bits;
+		ret = deko_data_alias_canary_leaf_pfn(current->mm,
+						       syscall_body->di,
+						       &source_pfn_bits, true,
+						       &original_pte_value, 0);
+		if (!ret) {
+			current->deko_data_alias_canary_target_va =
+				syscall_body->di;
+			current->deko_data_alias_canary_original_pte =
+				original_pte_value;
+			current->deko_data_alias_canary_foreign_pfn_bits =
+				source_pfn_bits;
+			WRITE_ONCE(current->deko_data_alias_canary_target_valid,
+				   true);
+		}
+	}
+	mutex_unlock(&deko_data_alias_canary_lock);
+	if (!ret)
+		pr_err("data-alias canary injected foreign PTE source_pid=%d target_pid=%d target_va=0x%llx pfn_bits=0x%llx\n",
+		       deko_data_alias_canary_source_pid, current->pid,
+		       (unsigned long long)syscall_body->di,
+		       (unsigned long long)source_pfn_bits);
+	return ret;
+}
+
+/*
+ * Keep the deliberately corrupt Linux page table long enough for VMPL0 to
+ * inspect and reject it, then restore Linux's original leaf before exit_mmap()
+ * performs its ordinary rmap accounting.  This is test-harness hygiene only:
+ * VMPL0 has already made the fail-closed decision, and Linux remains outside
+ * the TCB.  No explicit TLB operation is needed because the rejected task is
+ * never returned to userspace and the normal mm teardown follows immediately.
+ */
+static void deko_cleanup_data_alias_canary(void)
+{
+	u64 original_pfn_bits;
+	u64 foreign_pfn_bits;
+	unsigned long target_va;
+	bool restored = false;
+	int ret = 0;
+
+	mutex_lock(&deko_data_alias_canary_lock);
+	if (READ_ONCE(current->deko_data_alias_canary_target_valid)) {
+		target_va = current->deko_data_alias_canary_target_va;
+		foreign_pfn_bits =
+			current->deko_data_alias_canary_foreign_pfn_bits;
+		original_pfn_bits =
+			current->deko_data_alias_canary_original_pte &
+			PTE_PFN_MASK;
+		if (!current->mm) {
+			ret = -ESRCH;
+		} else {
+			ret = deko_data_alias_canary_leaf_pfn(
+				current->mm, target_va, &original_pfn_bits, true,
+				NULL, foreign_pfn_bits);
+			restored = ret == 0;
+		}
+		WRITE_ONCE(current->deko_data_alias_canary_target_valid,
+			   false);
+	} else {
+		target_va = 0;
+	}
+	if (deko_data_alias_canary_source_valid &&
+	    deko_data_alias_canary_source_pid == current->pid)
+		deko_data_alias_canary_source_valid = false;
+	mutex_unlock(&deko_data_alias_canary_lock);
+
+	if (restored)
+		pr_err("data-alias canary restored rejected target PTE pid=%d va=0x%lx\n",
+		       current->pid, target_va);
+	else if (ret)
+		pr_warn("data-alias canary target cleanup failed pid=%d va=0x%lx ret=%d\n",
+			current->pid, target_va, ret);
+}
 
 struct deko_migration_req {
 	u32 old_cpu;
@@ -1162,6 +1501,10 @@ struct deko_ring_poller {
 	struct task_struct *owner;
 	struct task_struct *task;
 	struct completion exited;
+	wait_queue_head_t completion_wait;
+	wait_queue_head_t work_wait;
+	atomic_t work_seq;
+	u64 last_owner_safepoint_ns;
 	bool stop;
 	bool started;
 };
@@ -1359,15 +1702,114 @@ static int deko_prepare_data_pin_transition(
 static inline bool deko_ring_poller_syscall_eligible(u64 syscall_num)
 {
 	switch (syscall_num) {
+	/*
+	 * These primitives do not require the owner's per-thread register or
+	 * signal state. create_io_thread() shares VM, FS, files, credentials,
+	 * namespaces, and the thread group, so executing them here preserves
+	 * their process-visible semantics while avoiding a VMPL round trip.
+	 * The clock and descriptor-control operations below are bounded local
+	 * work: none waits for external readiness.  accept is handled separately
+	 * because only a nonblocking listening descriptor has that property.
+	 * Keep this an explicit allowlist: lifecycle and unknown syscalls must
+	 * continue through the owner, where monitor quarantine and completion
+	 * processing are serialized with protected execution.
+	 */
+	case __NR_getppid:
+	case __NR_stat:
+	case __NR_fstat:
+	case __NR_newfstatat:
+	case __NR_open:
+	case __NR_openat:
+	case __NR_close:
+	case __NR_lseek:
+	case __NR_setsockopt:
+	case __NR_epoll_ctl:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/*
+ * The poller must not claim descriptor operations that can wait for external
+ * readiness.  O_NONBLOCK and MSG_DONTWAIT make that contract explicit.  A
+ * normal regular file is also bounded by storage service rather than peer
+ * readiness; anonymous-inode "regular" files (eventfd, timerfd, and similar)
+ * are excluded because their reads can block.  VMPL2 owns this file metadata,
+ * so the result is only a scheduling decision and never a security decision.
+ */
+static bool deko_ring_fd_operation_is_poll_safe(u64 fd_num)
+{
+	struct fd fd;
+	struct file *file;
+	struct inode *inode;
+	bool safe;
+
+	if (fd_num > INT_MAX)
+		return true;
+
+	fd = fdget((int)fd_num);
+	if (fd_empty(fd))
+		return true;
+
+	file = fd_file(fd);
+	inode = file_inode(file);
+	safe = (READ_ONCE(file->f_flags) & O_NONBLOCK) != 0 ||
+		(S_ISREG(inode->i_mode) &&
+		 READ_ONCE(inode->i_sb->s_magic) != ANON_INODE_FS_MAGIC) ||
+		S_ISDIR(inode->i_mode);
+	fdput(fd);
+	return safe;
+}
+
+static bool
+deko_ring_entry_blocks_by_contract(const struct deko_syscall_entry *entry)
+{
+	u64 syscall_num = READ_ONCE(entry->ax);
+
+	switch (syscall_num) {
+	case __NR_epoll_wait_old:
+	case __NR_epoll_wait:
+	case __NR_epoll_pwait:
+		return READ_ONCE(entry->r10) != 0;
+#ifdef __NR_epoll_pwait2
+	case __NR_epoll_pwait2:
+		return true;
+#endif
+	case __NR_accept:
+	case __NR_accept4:
+		return !deko_ring_fd_operation_is_poll_safe(
+			READ_ONCE(entry->di));
 	case __NR_read:
 	case __NR_write:
 	case __NR_pread64:
 	case __NR_pwrite64:
 	case __NR_readv:
 	case __NR_writev:
+		return !deko_ring_fd_operation_is_poll_safe(
+			READ_ONCE(entry->di));
 	case __NR_recvfrom:
 	case __NR_sendto:
-	case __NR_sendfile:
+		return (READ_ONCE(entry->r10) & MSG_DONTWAIT) == 0 &&
+		       !deko_ring_fd_operation_is_poll_safe(
+			       READ_ONCE(entry->di));
+	case __NR_futex:
+		switch (READ_ONCE(entry->si) & FUTEX_CMD_MASK) {
+		case FUTEX_WAIT:
+		case FUTEX_WAIT_BITSET:
+		case FUTEX_WAIT_REQUEUE_PI:
+		case FUTEX_LOCK_PI:
+		case FUTEX_LOCK_PI2:
+			return true;
+		default:
+			return false;
+		}
+	case __NR_poll:
+	case __NR_ppoll:
+	case __NR_select:
+	case __NR_pselect6:
+	case __NR_nanosleep:
+	case __NR_clock_nanosleep:
 		return true;
 	default:
 		return false;
@@ -1390,14 +1832,56 @@ deko_ring_poller_entry_eligible(const struct deko_syscall_entry *entry)
 		return true;
 
 	switch (syscall_num) {
+	case __NR_read:
+	case __NR_write:
+	case __NR_pread64:
+	case __NR_pwrite64:
+	case __NR_readv:
+	case __NR_writev:
+		return deko_ring_fd_operation_is_poll_safe(
+			READ_ONCE(entry->di));
+	case __NR_recvfrom:
+	case __NR_sendto:
+		return (READ_ONCE(entry->r10) & MSG_DONTWAIT) != 0 ||
+		       deko_ring_fd_operation_is_poll_safe(
+			       READ_ONCE(entry->di));
+	case __NR_sendfile:
+		return deko_ring_fd_operation_is_poll_safe(
+			       READ_ONCE(entry->di)) &&
+		       deko_ring_fd_operation_is_poll_safe(
+			       READ_ONCE(entry->si));
+	case __NR_accept:
+	case __NR_accept4:
+		return deko_ring_fd_operation_is_poll_safe(
+			READ_ONCE(entry->di));
 	case __NR_epoll_wait_old:
 	case __NR_epoll_wait:
-	case __NR_epoll_pwait:
 		return deko_syscall_ring_entry_has_flag(
 			entry, DEKO_SYSCALL_RING_ENTRY_FLAG_EPOLL_PEEK);
 	default:
 		return false;
 	}
+}
+
+static inline bool deko_ring_poller_may_claim(
+	const struct deko_syscall_ring *ring,
+	const struct deko_syscall_entry *entry)
+{
+	/*
+	 * A flagged epoll_wait is only a bounded readiness wait during the
+	 * monitor-defined VMPL1 asynchronous epoch. If the per-request epoch expires,
+	 * VMPL0 clears the shared hint before entering the owner fallback, leaving
+	 * the unchanged remainder of a long blocking operation for that owner. The
+	 * hint is not authorization: entry publication and VMPL0 completion
+	 * validation remain authoritative even if VMPL2 forges it.
+	 */
+	if (!deko_ring_poller_entry_eligible(entry))
+		return false;
+	if (deko_syscall_ring_entry_has_flag(
+		    entry, DEKO_SYSCALL_RING_ENTRY_FLAG_EPOLL_PEEK))
+		return READ_ONCE(ring->producer_state) ==
+		       DEKO_RING_PRODUCER_ACTIVE;
+	return true;
 }
 
 static inline bool deko_ring_poller_syscall_dangerous(u64 syscall_num)
@@ -1619,16 +2103,91 @@ static int deko_pin_prefault_user_range(struct mm_struct *mm,
 	return 0;
 }
 
+/*
+ * The exec span is reserved for complete ELF images.  Admit only the
+ * non-writable, non-executable, private file pieces of that image as eager
+ * immutable data.  This deliberately excludes generic file mappings and
+ * writable initialized data.
+ */
+static bool deko_range_is_immutable_exec_image(struct mm_struct *mm,
+					       unsigned long start_addr,
+					       unsigned long end_addr)
+{
+	struct vm_area_struct *vma;
+	unsigned long span_base;
+	unsigned long span_end;
+	bool eligible = false;
+
+	if (!mm || start_addr >= end_addr ||
+	    !READ_ONCE(mm->deko_exec_span))
+		return false;
+
+	span_base = READ_ONCE(mm->deko_exec_span_base);
+	if (check_add_overflow(span_base, DEKO_EXEC_SPAN_SIZE, &span_end) ||
+	    start_addr < span_base || end_addr > span_end)
+		return false;
+
+	mmap_read_lock(mm);
+	vma = find_vma(mm, start_addr);
+	if (vma && start_addr >= vma->vm_start && end_addr <= vma->vm_end &&
+	    vma->vm_file && is_cow_mapping(vma->vm_flags) &&
+	    (vma->vm_flags & VM_READ) && (vma->vm_flags & VM_LOCKED) &&
+	    !(vma->vm_flags & (VM_WRITE | VM_EXEC | VM_SHARED | VM_IO |
+			       VM_PFNMAP | VM_MIXEDMAP)))
+		eligible = true;
+	mmap_read_unlock(mm);
+
+	return eligible;
+}
+
+static int deko_admit_immutable_exec_image_range(struct mm_struct *mm,
+						 unsigned long start_addr,
+						 unsigned long end_addr,
+						 const char *reason)
+{
+	unsigned long cur = start_addr;
+
+	while (cur < end_addr) {
+		unsigned long leaf_end = ALIGN(cur + 1, PMD_SIZE);
+		unsigned long remaining = (end_addr - cur) >> PAGE_SHIFT;
+		unsigned long leaf_pages = (leaf_end - cur) >> PAGE_SHIFT;
+		unsigned long requested = min3(remaining, leaf_pages,
+					       (unsigned long)DEKO_PF_FAULT_AROUND_MAX_PAGES);
+		unsigned long admitted_pages = 1;
+		u64 first_token;
+		u64 first_page_gpa;
+		int ret;
+
+		if (!requested)
+			return -EINVAL;
+		if (requested == 1) {
+			ret = deko_pin_private_data_page(mm, cur, &first_token,
+						 &first_page_gpa);
+		} else {
+			ret = deko_pin_private_data_fault_around(
+				mm, cur, requested, &first_token,
+				&first_page_gpa, &admitted_pages);
+		}
+		if (ret < 0 || !admitted_pages || admitted_pages > requested)
+			return ret < 0 ? ret : -EFAULT;
+		ret = deko_notify_monitor_immutable_range_ready(
+			cur, cur + (admitted_pages << PAGE_SHIFT),
+			first_page_gpa, admitted_pages, reason);
+		if (ret < 0)
+			return ret;
+		cur += admitted_pages << PAGE_SHIFT;
+	}
+	return 0;
+}
+
 static int eager_fault_user_range(struct mm_struct *mm,
 				  unsigned long start_addr,
 				  unsigned long length, unsigned long prot,
 				  const char *reason)
 {
 	unsigned long end_addr;
+	bool immutable_exec_image;
 	int ret;
-
-	if (READ_ONCE(deko_no_eager_fault))
-		return 0;
 
 	if (!mm || !length || !prot)
 		return 0;
@@ -1640,6 +2199,11 @@ static int eager_fault_user_range(struct mm_struct *mm,
 	start_addr = PAGE_ALIGN_DOWN(start_addr);
 
 	if (start_addr >= end_addr)
+		return 0;
+
+	immutable_exec_image = prot == PROT_READ &&
+		deko_range_is_immutable_exec_image(mm, start_addr, end_addr);
+	if (READ_ONCE(deko_no_eager_fault) && !immutable_exec_image)
 		return 0;
 
 	deko_clamp_file_tail_populate_range(mm, start_addr, &end_addr, prot,
@@ -1660,7 +2224,19 @@ static int eager_fault_user_range(struct mm_struct *mm,
 		return ret;
 	}
 
-	ret = deko_pin_prefault_user_range(mm, start_addr, end_addr, prot, reason);
+	/*
+	 * FOLL_WRITE creates a context-private COW frame without changing the R--
+	 * VMA permission.  VMPL0 later authenticates and write-protects that exact
+	 * pinned frame before VMPL1 can consume it.
+	 */
+	if (immutable_exec_image && current->is_monitored)
+		ret = deko_admit_immutable_exec_image_range(mm, start_addr,
+						     end_addr, reason);
+	else
+		ret = deko_pin_prefault_user_range(mm, start_addr, end_addr,
+						   immutable_exec_image ?
+							   prot | PROT_WRITE : prot,
+						   reason);
 	if (ret < 0) {
 		pr_err("Prefault range failed for %s: start=0x%lx end=0x%lx length=0x%lx prot=0x%lx ret=%d\n",
 			reason, start_addr, end_addr, length, prot, ret);
@@ -2249,11 +2825,17 @@ static int exit_lifecycle_handler(struct mm_struct *mm, unsigned long ax)
 	if (mm && current->is_monitored) {
 		args.exec_span = READ_ONCE(mm->deko_exec_span);
 		args.exec_span_base = READ_ONCE(mm->deko_exec_span_base);
-		ret = deko_unlift_all_exec_user_ranges(mm, "exit");
-		if (ret < 0)
-			pr_warn("Failed to unlift all executable ranges before app-exit report pid=%d comm=%s ret=%d\n",
-				current->pid, current->comm, ret);
 	}
+
+	/*
+	 * Do not unlift the mm here.  Every monitored thread reports its own
+	 * exit, but threads sharing an mm also share the executable-page ledger.
+	 * Unlifting on the first thread exit would restore the whole address
+	 * space to VMPL2 while sibling VMPL1 threads can still execute.  VMPL0's
+	 * monitor-owned address-space task count performs the authoritative final
+	 * restoration when the last registered task is removed.  Linux retains
+	 * only its local page pins until exit_mmap() tears down the mm.
+	 */
 
 	ret = deko_svsm_call_locked(&call, deko_prepare_exit_call, &args);
 	if (ret == -EINVAL) {
@@ -2475,6 +3057,9 @@ static int deko_app_handle_system_calls(
 	}
 
 	sys_retval = syscall_fn(&tmp_regs);
+	ret = deko_run_data_alias_canary(syscall_body, syscall_nr);
+	if (ret < 0)
+		sys_retval = ret;
 
 	if (override_current_regs)
 		*current_regs = saved_current_regs;
@@ -2550,15 +3135,94 @@ static void deko_syscall_ring_entry_to_body(
 	syscall_body->r9 = READ_ONCE(entry->r9);
 }
 
+static void deko_syscall_ring_signal_owner(struct deko_ring_poller *poller,
+					   bool from_poller)
+{
+	if (!poller || !from_poller)
+		return;
+
+	/* Pairs with wait_event()'s queue publication and predicate recheck. */
+	smp_mb();
+	if (waitqueue_active(&poller->completion_wait))
+		wake_up_all(&poller->completion_wait);
+}
+
+static void deko_syscall_ring_wake_poller(struct deko_ring_poller *poller)
+{
+	if (!poller || !poller->task)
+		return;
+
+	/*
+	 * The sequence closes the race between publishing ASLEEP and entering the
+	 * wait queue.  A wake that arrives in that window changes the predicate,
+	 * so wait_event() cannot turn it into a scheduler-tick-sized delay.
+	 */
+	atomic_inc(&poller->work_seq);
+	smp_mb__after_atomic();
+	wake_up_all(&poller->work_wait);
+}
+
+static bool
+deko_syscall_ring_owner_safepoint_due(struct deko_ring_poller *poller)
+{
+	u64 interval_ns = READ_ONCE(deko_ring_owner_safepoint_ns);
+	u64 now_ns;
+	u64 last_ns;
+
+	/* A zero interval retains the conservative per-boundary behavior. */
+	if (!poller || !interval_ns)
+		return true;
+
+	now_ns = ktime_get_mono_fast_ns();
+	last_ns = READ_ONCE(poller->last_owner_safepoint_ns);
+	if (now_ns >= last_ns && now_ns - last_ns < interval_ns)
+		return false;
+
+	WRITE_ONCE(poller->last_owner_safepoint_ns, now_ns);
+	return true;
+}
+
+/*
+ * The dedicated poller performs at most one short readiness wait for a flagged
+ * epoll request. Already-ready descriptors return immediately; readiness that
+ * arrives just after publication wakes the poller directly instead of requiring
+ * hundreds of repeated zero-timeout syscalls. A miss is requeued and the owner
+ * performs the caller's original long wait. The one-millisecond bound is fixed,
+ * public, and independent of labels, payload data, and readiness state.
+ */
+static int deko_syscall_ring_run_epoll_probe(
+	struct deko_syscall_body *syscall_body,
+	struct deko_data_pin_transition *pin_transition)
+{
+	u64 syscall_nr = syscall_body->ax;
+	u64 started_ns = ktime_get_ns();
+	s32 original_timeout = (s32)syscall_body->r10;
+	s32 probe_timeout = original_timeout == 0 ? 0 :
+		DEKO_RING_EPOLL_NOTIFICATION_WAIT_MS;
+	int ret;
+
+	syscall_body->r10 = probe_timeout;
+	syscall_body->ax = syscall_nr;
+	ret = deko_app_handle_system_calls(syscall_body, pin_transition);
+	trace_deko_ring_epoll_probe(original_timeout, probe_timeout,
+				     (s64)syscall_body->ax, ret,
+				     ktime_get_ns() - started_ns);
+	return ret;
+}
+
 static int deko_syscall_ring_complete_claimed(
 	struct deko_shared_buf *buf, struct deko_syscall_entry *entry, u32 index,
 	bool *normal_exit, int *exit_code, bool from_poller,
+	struct deko_ring_poller *poller,
+	bool *requeued,
 	struct deko_data_pin_transition *pin_transition)
 {
 	struct deko_syscall_body syscall_body = { 0 };
 	u64 syscall_nr;
+	s32 original_timeout;
 	int ret;
 
+	*requeued = false;
 	deko_syscall_ring_entry_to_body(entry, &syscall_body);
 	syscall_nr = syscall_body.ax;
 
@@ -2570,10 +3234,38 @@ static int deko_syscall_ring_complete_claimed(
 		WRITE_ONCE(entry->ret, syscall_body.ax);
 		WRITE_ONCE(buf->syscall_body.ax, syscall_body.ax);
 		smp_store_release(&entry->state, DEKO_SYSCALL_RING_ENTRY_DONE);
+		deko_syscall_ring_signal_owner(poller, from_poller);
 		return 0;
 	}
 
-	ret = deko_app_handle_system_calls(&syscall_body, pin_transition);
+	if (from_poller &&
+	    deko_syscall_ring_entry_has_flag(
+		    entry, DEKO_SYSCALL_RING_ENTRY_FLAG_EPOLL_PEEK)) {
+		original_timeout = (s32)syscall_body.r10;
+		ret = deko_syscall_ring_run_epoll_probe(&syscall_body,
+						  pin_transition);
+		if (ret == 0 && syscall_body.ax == 0 &&
+		    (original_timeout < 0 ||
+		     original_timeout > DEKO_RING_EPOLL_NOTIFICATION_WAIT_MS)) {
+			/*
+			 * A bounded miss transfers this request exclusively to the
+			 * owner.  Leaving EPOLL_PEEK set lets the poller win the READY
+			 * race again and repeat the bounded wait indefinitely.  The flag
+			 * is only an untrusted scheduling hint; clearing it changes no
+			 * request field, authorization decision, or completion check.
+			 */
+			WRITE_ONCE(entry->_reserved,
+				   READ_ONCE(entry->_reserved) &
+					   ~DEKO_SYSCALL_RING_ENTRY_FLAG_EPOLL_PEEK);
+			smp_store_release(&entry->state,
+					  DEKO_SYSCALL_RING_ENTRY_READY);
+			deko_syscall_ring_signal_owner(poller, true);
+			*requeued = true;
+			return 0;
+		}
+	} else {
+		ret = deko_app_handle_system_calls(&syscall_body, pin_transition);
+	}
 	if (ret != 0) {
 		pr_err("Error handling syscall ring entry pid=%d index=%u syscall=%llu ret=%d\n",
 		       current->pid, index, (unsigned long long)syscall_nr, ret);
@@ -2583,6 +3275,7 @@ static int deko_syscall_ring_complete_claimed(
 	WRITE_ONCE(entry->ret, syscall_body.ax);
 	WRITE_ONCE(buf->syscall_body.ax, syscall_body.ax);
 	smp_store_release(&entry->state, DEKO_SYSCALL_RING_ENTRY_DONE);
+	deko_syscall_ring_signal_owner(poller, from_poller);
 
 	if (!from_poller && is_exit_syscall(syscall_nr)) {
 		if (exit_code)
@@ -2594,15 +3287,21 @@ static int deko_syscall_ring_complete_claimed(
 }
 
 static int deko_syscall_ring_wait_done(struct deko_syscall_entry *entry,
-				       u32 index)
+				       u32 index,
+				       struct deko_ring_poller *poller,
+				       bool blocks_by_contract)
 {
+	u64 spin_started_ns = ktime_get_ns();
 	unsigned int spins = 0;
+	u32 state;
 
-	for (;;) {
-		u32 state = smp_load_acquire(&entry->state);
+	while (!blocks_by_contract) {
+		state = smp_load_acquire(&entry->state);
 
 		if (state == DEKO_SYSCALL_RING_ENTRY_DONE)
 			return 0;
+		if (state == DEKO_SYSCALL_RING_ENTRY_READY)
+			return 1;
 
 		if (state != DEKO_SYSCALL_RING_ENTRY_CLAIMED) {
 			pr_err("Deko syscall ring wait saw invalid state pid=%d index=%u state=%u\n",
@@ -2612,12 +3311,44 @@ static int deko_syscall_ring_wait_done(struct deko_syscall_entry *entry,
 
 		cpu_relax();
 		spins++;
-		if ((spins & (DEKO_RING_WAIT_RESCHED_INTERVAL - 1)) == 0)
-			cond_resched();
+		if ((spins & (DEKO_RING_CLAIM_SPIN_CHECK_INTERVAL - 1)) == 0 &&
+		    ktime_get_ns() - spin_started_ns >=
+			    DEKO_RING_CLAIM_SPIN_BUDGET_NS)
+			break;
 	}
+
+	/*
+	 * A claimed request may be waiting on external readiness in the poller.
+	 * Use a service-time budget rather than an instruction-count budget: the
+	 * former covers normal mediated copies without depending on a particular
+	 * CPU's pause cost.  After the budget, sleeping is required so one blocking
+	 * syscall cannot consume the owner's CPU indefinitely.
+	 */
+	if (!poller) {
+		pr_err("Deko syscall ring wait has no poller pid=%d index=%u\n",
+		       current->pid, index);
+		return -EIO;
+	}
+
+	wait_event(poller->completion_wait,
+		   smp_load_acquire(&entry->state) !=
+			   DEKO_SYSCALL_RING_ENTRY_CLAIMED ||
+		   READ_ONCE(poller->stop));
+
+	state = smp_load_acquire(&entry->state);
+	if (state == DEKO_SYSCALL_RING_ENTRY_DONE)
+		return 0;
+	if (state == DEKO_SYSCALL_RING_ENTRY_READY)
+		return 1;
+	if (READ_ONCE(poller->stop))
+		return -ECANCELED;
+
+	pr_err("Deko syscall ring wait woke in invalid state pid=%d index=%u state=%u\n",
+	       current->pid, index, state);
+	return -EIO;
 }
 
-static bool deko_syscall_ring_has_poller_ready(
+static bool deko_syscall_ring_has_poller_wake_work(
 	const struct deko_syscall_ring *ring)
 {
 	u32 head = READ_ONCE(ring->head);
@@ -2631,7 +3362,7 @@ static bool deko_syscall_ring_has_poller_ready(
 		u32 state = smp_load_acquire(&entry->state);
 
 		if (state == DEKO_SYSCALL_RING_ENTRY_READY)
-			return deko_ring_poller_entry_eligible(entry);
+			return deko_ring_poller_may_claim(ring, entry);
 		if (state == DEKO_SYSCALL_RING_ENTRY_CLAIMED)
 			return false;
 
@@ -2641,11 +3372,41 @@ static bool deko_syscall_ring_has_poller_ready(
 	return false;
 }
 
+/*
+ * Pollers are an optional latency optimization, not part of request
+ * authorization or completion.  Starting one for every clone at task launch
+ * makes an otherwise idle helper thread permanently consume scheduler quota
+ * while it executes VMPL1 code.  Instead, let the owner service the first
+ * poller-eligible request synchronously and use that validated, release-
+ * published request as the demand signal for subsequent asynchronous work.
+ * Contract-blocking and poller-ineligible requests therefore never allocate a
+ * polling worker merely because the protected thread exists.
+ */
+static bool deko_syscall_ring_needs_poller(struct deko_shared_buf *buf)
+{
+	struct deko_syscall_ring *ring;
+
+	if (!buf || !buf->buf)
+		return false;
+
+	ring = (struct deko_syscall_ring *)buf->buf;
+	if (!deko_syscall_ring_available(ring))
+		return false;
+
+	return deko_syscall_ring_has_poller_wake_work(ring);
+}
+
 static int deko_syscall_ring_drain_common(struct deko_shared_buf *buf,
 					  bool *normal_exit, bool *handled,
 					  bool *ring_present,
 					  int *exit_code,
 					  bool from_poller,
+					  struct deko_ring_poller *poller,
+					  bool *owner_blocking_service,
+					  bool *made_progress,
+#ifdef DEKO_POLLER_METRICS
+					  u64 *completions_serviced,
+#endif
 					  struct deko_data_pin_transition *pin_transition)
 {
 	struct deko_syscall_ring *ring;
@@ -2654,6 +3415,10 @@ static int deko_syscall_ring_drain_common(struct deko_shared_buf *buf,
 
 	*handled = false;
 	*ring_present = false;
+	if (made_progress)
+		*made_progress = false;
+	if (owner_blocking_service)
+		*owner_blocking_service = false;
 	if (!buf || !buf->buf)
 		return 0;
 
@@ -2672,28 +3437,51 @@ static int deko_syscall_ring_drain_common(struct deko_shared_buf *buf,
 
 	while (head != tail) {
 		struct deko_syscall_entry *entry = &ring->entries[head];
+		bool requeued = false;
 		u32 state;
 		int ret;
 
 		state = smp_load_acquire(&entry->state);
 		if (state == DEKO_SYSCALL_RING_ENTRY_READY) {
 			if (from_poller &&
-			    !deko_ring_poller_entry_eligible(entry))
+			    !deko_ring_poller_may_claim(ring, entry))
 				break;
 			if (cmpxchg(&entry->state, DEKO_SYSCALL_RING_ENTRY_READY,
 				    DEKO_SYSCALL_RING_ENTRY_CLAIMED) !=
 			    DEKO_SYSCALL_RING_ENTRY_READY)
 				continue;
+			if (!from_poller && owner_blocking_service &&
+			    deko_ring_entry_blocks_by_contract(entry))
+				*owner_blocking_service = true;
 
 			ret = deko_syscall_ring_complete_claimed(
 				buf, entry, head, normal_exit, exit_code,
-				from_poller, pin_transition);
+				from_poller, poller, &requeued,
+				pin_transition);
+			if (requeued) {
+				/*
+				 * A zero-result epoll probe is handled work, but it
+				 * leaves the original request at the current head for
+				 * the next probe or the owner's blocking service.
+				 */
+				*handled = true;
+				return 0;
+			}
 		} else if (state == DEKO_SYSCALL_RING_ENTRY_CLAIMED) {
+			bool blocks_by_contract;
+
 			if (from_poller)
 				break;
-			ret = deko_syscall_ring_wait_done(entry, head);
-			if (ret != 0)
+			blocks_by_contract =
+				deko_ring_entry_blocks_by_contract(entry);
+			if (owner_blocking_service && blocks_by_contract)
+				*owner_blocking_service = true;
+			ret = deko_syscall_ring_wait_done(
+				entry, head, poller, blocks_by_contract);
+			if (ret < 0)
 				return ret;
+			if (ret > 0)
+				continue;
 		} else if (state == DEKO_SYSCALL_RING_ENTRY_DONE) {
 			ret = 0;
 		} else if (state == DEKO_SYSCALL_RING_ENTRY_EMPTY) {
@@ -2706,10 +3494,16 @@ static int deko_syscall_ring_drain_common(struct deko_shared_buf *buf,
 		}
 
 		*handled = true;
+		if (made_progress)
+			*made_progress = true;
 		drained++;
 		head = deko_syscall_ring_advance_head(ring, head);
 		if (head >= DEKO_RING_CAPACITY)
 			return -EINVAL;
+#ifdef DEKO_POLLER_METRICS
+		if (completions_serviced)
+			(*completions_serviced)++;
+#endif
 
 		if (ret != 0)
 			return ret;
@@ -2727,10 +3521,16 @@ static int deko_syscall_ring_drain_common(struct deko_shared_buf *buf,
 static int deko_syscall_ring_drain(struct deko_shared_buf *buf,
 				   bool *normal_exit, bool *handled,
 				   bool *ring_present, int *exit_code,
+				   struct deko_ring_poller *poller,
+				   bool *owner_blocking_service,
 				   struct deko_data_pin_transition *pin_transition)
 {
 	return deko_syscall_ring_drain_common(buf, normal_exit, handled,
 					      ring_present, exit_code, false,
+					      poller, owner_blocking_service, NULL,
+#ifdef DEKO_POLLER_METRICS
+					      NULL,
+#endif
 					      pin_transition);
 }
 
@@ -2739,7 +3539,16 @@ static int deko_syscall_ring_poller_main(void *data)
 	struct deko_ring_poller *poller = data;
 	struct deko_syscall_ring *ring = poller->ring;
 	u64 idle_since = rdtsc_ordered();
+	unsigned int resched_ticks = 0;
 	char comm[TASK_COMM_LEN] = {};
+#ifdef DEKO_POLLER_METRICS
+	u64 metrics_iterations = 0;
+	u64 metrics_iterations_with_work = 0;
+	u64 metrics_completions_serviced = 0;
+	u64 metrics_start_cycles;
+	u64 metrics_start_utime_ns;
+	u64 metrics_start_stime_ns;
+#endif
 
 	snprintf(comm, sizeof(comm), "deko-ring-%d", current->pid);
 	set_task_comm(current, comm);
@@ -2750,9 +3559,15 @@ static int deko_syscall_ring_poller_main(void *data)
 	 * poller's pid after the owner has already reclaimed the application.
 	 */
 	current->is_monitored = false;
+#ifdef DEKO_POLLER_METRICS
+	metrics_start_cycles = rdtsc_ordered();
+	task_cputime_adjusted(current, &metrics_start_utime_ns,
+			       &metrics_start_stime_ns);
+#endif
 
 	for (;;) {
 		bool handled = false;
+		bool made_progress = false;
 		bool normal_exit = false;
 		bool ring_present = false;
 		u64 now;
@@ -2779,7 +3594,16 @@ static int deko_syscall_ring_poller_main(void *data)
 
 		ret = deko_syscall_ring_drain_common(poller->buf, &normal_exit,
 						     &handled, &ring_present,
-						     NULL, true, NULL);
+						     NULL, true, poller, NULL,
+						     &made_progress,
+#ifdef DEKO_POLLER_METRICS
+						     &metrics_completions_serviced,
+#endif
+						     NULL);
+#ifdef DEKO_POLLER_METRICS
+		barrier();
+		metrics_iterations++;
+#endif
 		if (ret != 0)
 			pr_warn("Deko syscall ring poller drain failed pid=%d ret=%d\n",
 				current->pid, ret);
@@ -2787,9 +3611,62 @@ static int deko_syscall_ring_poller_main(void *data)
 		now = rdtsc_ordered();
 		WRITE_ONCE(ring->poller_heartbeat, now);
 
-		if (handled) {
+		if (made_progress) {
+#ifdef DEKO_POLLER_METRICS
+			metrics_iterations_with_work++;
+#endif
 			idle_since = now;
-			cond_resched();
+			resched_ticks++;
+			if ((resched_ticks &
+			     (DEKO_RING_POLLER_RESCHED_INTERVAL - 1)) == 0)
+				cond_resched();
+			continue;
+		}
+		if (handled) {
+			/* A zero-result readiness probe is work, but not progress. */
+			resched_ticks++;
+			if ((resched_ticks &
+			     (DEKO_RING_POLLER_RESCHED_INTERVAL - 1)) == 0)
+				cond_resched();
+		}
+
+		/*
+		 * VMPL1 cannot notify a sleeping VMPL2 thread without taking the very
+		 * transition this asynchronous path avoids. Keep the dedicated consumer
+		 * runnable for the complete monitor-defined VMPL1 epoch, including the
+		 * user-mode gap between requests. VMPL0 publishes IDLE before every real
+		 * owner fallback, so externally blocking waits consume no poller CPU.
+		 * This shared value remains only a scheduling hint: even if forged, the
+		 * poller executes nothing until the normal ring state machine accepts a
+		 * fully published, explicitly eligible entry.
+		 */
+		if (READ_ONCE(ring->producer_state) ==
+		    DEKO_RING_PRODUCER_ACTIVE) {
+			unsigned int sleep_us =
+				READ_ONCE(deko_ring_poller_active_sleep_us);
+
+			/*
+			 * The protected producer cannot wake this VMPL2 task without
+			 * taking the transition that the asynchronous ring avoids.  A
+			 * continuously runnable empty-ring consumer, however, spends the
+			 * application's cgroup quota in parallel with VMPL1 and can
+			 * throttle both tasks for the rest of every CFS period.  Poll at a
+			 * fixed high-resolution cadence instead.  The interval is a public
+			 * boot-time scheduling parameter and never depends on labels,
+			 * payload bytes, or a protected completion value.  A published
+			 * request is still claimed and completed immediately on the next
+			 * pass through the unchanged validation state machine.
+			 */
+			if (sleep_us) {
+				usleep_range(sleep_us, sleep_us + 1);
+				continue;
+			}
+
+			cpu_relax();
+			resched_ticks++;
+			if ((resched_ticks &
+			     (DEKO_RING_POLLER_RESCHED_INTERVAL - 1)) == 0)
+				cond_resched();
 			continue;
 		}
 
@@ -2798,6 +3675,7 @@ static int deko_syscall_ring_poller_main(void *data)
 		    now - idle_since > READ_ONCE(deko_ring_poller_idle_cycles)) {
 			unsigned int sleep_ms =
 				READ_ONCE(deko_ring_poller_sleep_ms);
+			int work_seq;
 
 			if (!sleep_ms) {
 				cpu_relax();
@@ -2805,24 +3683,64 @@ static int deko_syscall_ring_poller_main(void *data)
 				continue;
 			}
 
+			work_seq = atomic_read(&poller->work_seq);
 			WRITE_ONCE(ring->poller_state, DEKO_POLLER_ASLEEP);
 			smp_mb();
-			if (deko_syscall_ring_has_poller_ready(ring)) {
+			if (atomic_read(&poller->work_seq) != work_seq ||
+			    deko_syscall_ring_has_poller_wake_work(ring)) {
 				WRITE_ONCE(ring->poller_state, DEKO_POLLER_AWAKE);
 				idle_since = rdtsc_ordered();
 				continue;
 			}
-			schedule_timeout_interruptible(msecs_to_jiffies(sleep_ms));
+			wait_event_interruptible_timeout(
+				poller->work_wait,
+				atomic_read(&poller->work_seq) != work_seq ||
+					READ_ONCE(poller->stop),
+				msecs_to_jiffies(sleep_ms));
 			idle_since = rdtsc_ordered();
 			continue;
 		}
 
 		cpu_relax();
-		cond_resched();
+		resched_ticks++;
+		if ((resched_ticks &
+		     (DEKO_RING_POLLER_RESCHED_INTERVAL - 1)) == 0)
+			cond_resched();
 	}
 
+#ifdef DEKO_POLLER_METRICS
+	{
+		u64 metrics_end_cycles = rdtsc_ordered();
+		u64 metrics_end_utime_ns;
+		u64 metrics_end_stime_ns;
+
+		task_cputime_adjusted(current, &metrics_end_utime_ns,
+				       &metrics_end_stime_ns);
+		pr_info("POLLER_METRICS_V1 poller_tid=%d owner_tid=%d owner_tgid=%d owner_comm=%s iterations=%llu iterations_with_work=%llu completions_serviced=%llu cycles=%llu utime_start_ns=%llu stime_start_ns=%llu utime_end_ns=%llu stime_end_ns=%llu proc_utime_start_ticks=%llu proc_stime_start_ticks=%llu proc_utime_end_ticks=%llu proc_stime_end_ticks=%llu proc_clk_tck=%u\n",
+			current->pid, poller->owner->pid, poller->owner->tgid,
+			poller->owner->comm,
+			(unsigned long long)metrics_iterations,
+			(unsigned long long)metrics_iterations_with_work,
+			(unsigned long long)metrics_completions_serviced,
+			(unsigned long long)(metrics_end_cycles -
+					     metrics_start_cycles),
+			(unsigned long long)metrics_start_utime_ns,
+			(unsigned long long)metrics_start_stime_ns,
+			(unsigned long long)metrics_end_utime_ns,
+			(unsigned long long)metrics_end_stime_ns,
+			(unsigned long long)nsec_to_clock_t(
+				metrics_start_utime_ns),
+			(unsigned long long)nsec_to_clock_t(
+				metrics_start_stime_ns),
+			(unsigned long long)nsec_to_clock_t(
+				metrics_end_utime_ns),
+			(unsigned long long)nsec_to_clock_t(
+				metrics_end_stime_ns), USER_HZ);
+	}
+#endif
 	WRITE_ONCE(ring->poller_state, DEKO_POLLER_ASLEEP);
 	WRITE_ONCE(ring->poller_heartbeat, 0);
+	wake_up_all(&poller->completion_wait);
 	complete(&poller->exited);
 	do_exit(0);
 	return 0;
@@ -2852,8 +3770,21 @@ static void deko_ring_poller_configure_task(struct task_struct *task,
 	if (nice)
 		set_user_nice(task, nice);
 
-	if (affinity == DEKO_RING_POLLER_AFFINITY_NONE)
+	/*
+	 * create_io_thread() inherits the owner's affinity.  The owner is already
+	 * pinned to keep its VMPL1 doorbell and VMSA state CPU-local, so leaving
+	 * the inherited mask intact places producer and consumer on the same CPU
+	 * and makes the purportedly asynchronous path unable to run concurrently.
+	 * "none" means no explicit poller pinning: restore the normal online CPU
+	 * mask and let the scheduler place the infrastructure thread.
+	 */
+	if (affinity == DEKO_RING_POLLER_AFFINITY_NONE) {
+		ret = set_cpus_allowed_ptr(task, cpu_online_mask);
+		if (ret)
+			pr_warn("failed to restore Deko syscall ring poller scheduler mask pid=%d owner_cpu=%u ret=%d\n",
+				task->pid, owner_cpu, ret);
 		return;
+	}
 	if (affinity == DEKO_RING_POLLER_AFFINITY_NEXT)
 		target_cpu = deko_ring_poller_next_cpu(owner_cpu);
 	else if (affinity != DEKO_RING_POLLER_AFFINITY_SAME)
@@ -2864,10 +3795,11 @@ static void deko_ring_poller_configure_task(struct task_struct *task,
 		pr_warn("failed to pin Deko syscall ring poller pid=%d owner_cpu=%u target_cpu=%u ret=%d\n",
 			task->pid, owner_cpu, target_cpu, ret);
 	else
-		pr_debug("configured Deko syscall ring poller pid=%d owner_cpu=%u target_cpu=%u nice=%d idle_cycles=%llu sleep_ms=%u affinity=%u\n",
-			task->pid, owner_cpu, target_cpu, nice,
-			(unsigned long long)READ_ONCE(deko_ring_poller_idle_cycles),
-			READ_ONCE(deko_ring_poller_sleep_ms), affinity);
+		pr_debug("configured Deko syscall ring poller pid=%d owner_cpu=%u target_cpu=%u nice=%d idle_cycles=%llu sleep_ms=%u active_sleep_us=%u affinity=%u\n",
+				task->pid, owner_cpu, target_cpu, nice,
+				(unsigned long long)READ_ONCE(deko_ring_poller_idle_cycles),
+				READ_ONCE(deko_ring_poller_sleep_ms),
+				READ_ONCE(deko_ring_poller_active_sleep_us), affinity);
 }
 
 static int deko_syscall_ring_poller_start(struct deko_ring_poller **poller_out,
@@ -2896,6 +3828,10 @@ static int deko_syscall_ring_poller_start(struct deko_ring_poller **poller_out,
 	if (!poller)
 		return -ENOMEM;
 	init_completion(&poller->exited);
+	init_waitqueue_head(&poller->completion_wait);
+	init_waitqueue_head(&poller->work_wait);
+	atomic_set(&poller->work_seq, 0);
+	poller->last_owner_safepoint_ns = ktime_get_mono_fast_ns();
 
 	poller->buf = buf;
 	poller->ring = (struct deko_syscall_ring *)buf->buf;
@@ -2944,7 +3880,8 @@ static void deko_syscall_ring_poller_stop(struct deko_ring_poller *poller)
 		return;
 
 	WRITE_ONCE(poller->stop, true);
-	wake_up_process(poller->task);
+	wake_up_all(&poller->completion_wait);
+	deko_syscall_ring_wake_poller(poller);
 	wait_for_completion(&poller->exited);
 	put_task_struct(poller->task);
 	put_task_struct(poller->owner);
@@ -3750,6 +4687,247 @@ out_unpin:
 	return ret;
 }
 
+/*
+ * Materialize a fixed, forward fault-around window while retaining one
+ * durable data-pin entry per page.  Only the first absent run is returned:
+ * stopping at an already-present successor prevents VMPL0 from treating
+ * application data as a newly created page that must be zeroed.  VMPL0 chose
+ * whether this optimization was eligible and independently rewalks,
+ * classifies, and admits every returned 4 KiB leaf.
+ */
+static int deko_pin_private_data_fault_around(struct mm_struct *mm,
+					       unsigned long start_addr,
+					       unsigned long max_pages,
+					       u64 *first_token_out,
+					       u64 *first_page_gpa_out,
+					       unsigned long *page_count_out)
+{
+	struct deko_data_pin_entry **entries;
+	struct page **pages;
+	u64 *page_gpas;
+	bool *reused;
+	struct vm_area_struct *vma;
+	unsigned long end_addr;
+	unsigned long page;
+	unsigned long candidate_pages = 1;
+	unsigned long pinned_pages;
+	unsigned long page_count;
+	unsigned long i;
+	long pinned;
+	int locked = 1;
+	int ret = 0;
+	bool immutable_exec_image;
+
+	if (!mm || max_pages < 2 ||
+	    max_pages > DEKO_PF_FAULT_AROUND_MAX_PAGES ||
+	    !first_token_out || !first_page_gpa_out ||
+	    !page_count_out || start_addr >= TASK_SIZE_MAX ||
+	    start_addr & ~PAGE_MASK)
+		return -EINVAL;
+
+	*first_token_out = 0;
+	*first_page_gpa_out = 0;
+	*page_count_out = 0;
+	entries = kcalloc(max_pages, sizeof(*entries), GFP_KERNEL);
+	pages = kcalloc(max_pages, sizeof(*pages), GFP_KERNEL);
+	page_gpas = kcalloc(max_pages, sizeof(*page_gpas), GFP_KERNEL);
+	reused = kcalloc(max_pages, sizeof(*reused), GFP_KERNEL);
+	if (!entries || !pages || !page_gpas || !reused) {
+		ret = -ENOMEM;
+		goto out_free_arrays;
+	}
+
+	if (check_add_overflow(start_addr,
+			       max_pages << PAGE_SHIFT,
+			       &end_addr)) {
+		ret = -EINVAL;
+		goto out_free_arrays;
+	}
+	immutable_exec_image =
+		deko_range_is_immutable_exec_image(mm, start_addr, end_addr);
+
+	mmap_read_lock(mm);
+	vma = find_vma(mm, start_addr);
+	if (!vma || start_addr < vma->vm_start ||
+	    !deko_vma_is_private_data_candidate(vma)) {
+		mmap_read_unlock(mm);
+		ret = -EACCES;
+		goto out_free_arrays;
+	}
+	end_addr = min(end_addr, vma->vm_end);
+	mmap_read_unlock(mm);
+
+	if (immutable_exec_image) {
+		/*
+		 * Immutable image pages were eagerly materialized. They are preserved
+		 * and measured rather than zeroed, so present successors are eligible
+		 * for the same bounded transaction.
+		 */
+		candidate_pages = (end_addr - start_addr) >> PAGE_SHIFT;
+	} else {
+		/*
+		 * Anonymous admission retains the absent-prefix rule: a present
+		 * successor may contain application state and must not be re-zeroed.
+		 */
+		for (page = start_addr + PAGE_SIZE; page < end_addr;
+		     page += PAGE_SIZE) {
+			int present = deko_user_leaf_present_4k(mm, page);
+
+			if (present != 0)
+				break;
+			candidate_pages++;
+		}
+	}
+
+	/*
+	 * Materialize and pin the complete prefix with one GUP walk.  The old
+	 * implementation repeated the complete single-page path -- including
+	 * mmap locking, GUP, allocation, and the global pin mutex -- once per
+	 * page, which defeated most of the transition amortization.
+	 */
+	mmap_read_lock(mm);
+	pinned = pin_user_pages_remote(mm, start_addr, candidate_pages,
+				       FOLL_FORCE | FOLL_WRITE, pages, &locked);
+	if (locked)
+		mmap_read_unlock(mm);
+	if (pinned < 1) {
+		ret = pinned < 0 ? (int)pinned : -EFAULT;
+		goto out_free_arrays;
+	}
+	pinned_pages = pinned;
+	page_count = pinned_pages;
+
+	/*
+	 * Validate and allocate the candidate prefix before mutating the pin
+	 * tables.  A bad suffix shortens the batch; a bad first page fails it.
+	 */
+	for (i = 0; i < pinned_pages; i++) {
+		unsigned long page_addr = start_addr + (i << PAGE_SHIFT);
+		bool anon_exclusive = false;
+
+		if (!PageAnon(pages[i]) || !PageAnonExclusive(pages[i]) ||
+		    !deko_lookup_user_page_state(mm, page_addr, &page_gpas[i],
+						 &anon_exclusive) ||
+		    !anon_exclusive ||
+		    (page_gpas[i] & PAGE_MASK) !=
+			    ((u64)page_to_pfn(pages[i]) << PAGE_SHIFT)) {
+			if (!i) {
+				ret = -EFAULT;
+				goto out_unpin_all;
+			}
+			page_count = i;
+			break;
+		}
+
+		entries[i] = kzalloc(sizeof(*entries[i]), GFP_KERNEL);
+		if (!entries[i]) {
+			if (!i) {
+				ret = -ENOMEM;
+				goto out_unpin_all;
+			}
+			page_count = i;
+			break;
+		}
+	}
+
+	/*
+	 * Preflight the whole accepted prefix under one mutex, then publish all
+	 * new durable pins atomically.  Exact entries installed by a racing
+	 * sibling are reused; address/PFN conflicts still fail closed.
+	 */
+	mutex_lock(&deko_data_pin_lock);
+	for (i = 0; i < page_count; i++) {
+		unsigned long page_addr = start_addr + (i << PAGE_SHIFT);
+		struct deko_data_pin_entry *existing;
+		struct deko_data_pin_entry *alias;
+		unsigned long j;
+
+		existing = deko_data_pin_find_locked(mm, page_addr);
+		alias = deko_data_pin_find_page_locked(pages[i]);
+		for (j = 0; j < i; j++) {
+			if (pages[j] == pages[i]) {
+				ret = -EEXIST;
+				goto out_unlock_failed;
+			}
+		}
+		if (existing) {
+			if (existing->page != pages[i] ||
+			    (alias && alias != existing)) {
+				ret = -EEXIST;
+				goto out_unlock_failed;
+			}
+			reused[i] = true;
+			continue;
+		}
+		if (alias) {
+			ret = -EEXIST;
+			goto out_unlock_failed;
+		}
+	}
+
+	for (i = 0; i < page_count; i++) {
+		struct deko_data_pin_entry *entry;
+		u64 token;
+
+		if (reused[i]) {
+			entry = deko_data_pin_find_locked(
+				mm, start_addr + (i << PAGE_SHIFT));
+			if (!i)
+				*first_token_out = entry->token;
+			continue;
+		}
+
+		entry = entries[i];
+		do {
+			token = (u64)atomic64_inc_return(
+				&deko_data_pin_next_token);
+		} while (!token);
+		mmgrab(mm);
+		entry->mm = mm;
+		entry->addr = start_addr + (i << PAGE_SHIFT);
+		entry->page = pages[i];
+		entry->token = token;
+		list_add(&entry->node, &deko_data_pin_list);
+		hash_add(deko_data_pin_addr_table, &entry->addr_hash_node,
+			 deko_data_pin_addr_key(mm, entry->addr));
+		hash_add(deko_data_pin_page_table, &entry->page_hash_node,
+			 (unsigned long)entry->page);
+		entries[i] = NULL;
+		if (!i)
+			*first_token_out = token;
+	}
+	mutex_unlock(&deko_data_pin_lock);
+
+	*first_page_gpa_out = page_gpas[0];
+	*page_count_out = page_count;
+
+	/* Drop only the extra references taken for exact reused entries. */
+	for (i = 0; i < page_count; i++) {
+		if (reused[i])
+			unpin_user_page(pages[i]);
+		kfree(entries[i]);
+	}
+	if (page_count < pinned_pages)
+		unpin_user_pages(pages + page_count,
+				 pinned_pages - page_count);
+	ret = 0;
+	goto out_free_arrays;
+
+out_unlock_failed:
+	mutex_unlock(&deko_data_pin_lock);
+out_unpin_all:
+	for (i = 0; i < max_pages; i++)
+		kfree(entries[i]);
+	unpin_user_pages(pages, pinned_pages);
+
+out_free_arrays:
+	kfree(reused);
+	kfree(page_gpas);
+	kfree(pages);
+	kfree(entries);
+	return ret;
+}
+
 int deko_pin_present_private_data_vmas(struct mm_struct *mm,
 					const char *reason)
 {
@@ -4324,12 +5502,16 @@ static int deko_handle_page_fault_service(struct deko_shared_buf *buf)
 	unsigned int resolve_flags = 0;
 	u64 page_gpa = 0;
 	u64 data_pin_token = 0;
+	unsigned long resolved_pages = 0;
+	unsigned long fault_around_pages = 0;
 	bool anon_exclusive = false;
 	bool unshare_exec = false;
+	u64 started_ns;
 	int ret;
 
 	if (unlikely(!buf))
 		return -EFAULT;
+	started_ns = ktime_get_ns();
 
 	frame = &buf->page_fault;
 	req = &frame->req;
@@ -4353,6 +5535,21 @@ static int deko_handle_page_fault_service(struct deko_shared_buf *buf)
 	}
 	if (unlikely(req->version != DEKO_PAGE_FAULT_REQ_VERSION_V1 ||
 		     req->req_size != sizeof(*req))) {
+		ret = -EINVAL;
+		goto out_response;
+	}
+	if (unlikely(req->flags & ~(DEKO_PF_REQ_F_FAULT_AROUND |
+				    DEKO_PF_REQ_FAULT_AROUND_PAGES_MASK))) {
+		ret = -EINVAL;
+		goto out_response;
+	}
+	fault_around_pages =
+		(req->flags & DEKO_PF_REQ_FAULT_AROUND_PAGES_MASK) >>
+		DEKO_PF_REQ_FAULT_AROUND_PAGES_SHIFT;
+	if (unlikely((req->flags & DEKO_PF_REQ_F_FAULT_AROUND) ?
+		     (fault_around_pages < 2 ||
+		      fault_around_pages > DEKO_PF_FAULT_AROUND_MAX_PAGES) :
+		     fault_around_pages != 0)) {
 		ret = -EINVAL;
 		goto out_response;
 	}
@@ -4389,19 +5586,36 @@ static int deko_handle_page_fault_service(struct deko_shared_buf *buf)
 	 * Executable pages retain their separate exec-pin lifecycle.
 	 */
 	if (!ret && !(req->access & DEKO_PF_ACCESS_INSTR)) {
-		ret = deko_pin_private_data_page(mm, req->fault_va,
-						 &data_pin_token, &page_gpa);
+		if (req->flags & DEKO_PF_REQ_F_FAULT_AROUND &&
+		    req->reason == DEKO_PF_REASON_DEMAND &&
+		    !(req->access & DEKO_PF_ACCESS_PRESENT)) {
+			ret = deko_pin_private_data_fault_around(
+				mm, req->page_va, fault_around_pages,
+				&data_pin_token, &page_gpa, &resolved_pages);
+		} else {
+			ret = deko_pin_private_data_page(mm, req->fault_va,
+							 &data_pin_token,
+							 &page_gpa);
+			if (!ret)
+				resolved_pages = 1;
+		}
 		if (!ret) {
 			anon_exclusive = true;
 			resolve_flags |= DEKO_PF_RESOLVE_F_DATA_PINNED;
+			if (resolved_pages > 1)
+				resolve_flags |=
+					DEKO_PF_RESOLVE_F_FAULT_AROUND;
 		}
-	} else if (!ret &&
-		   !deko_lookup_user_page_state(mm, req->fault_va, &page_gpa,
-						&anon_exclusive)) {
-		pr_warn("Deko page fault service could not resolve executable leaf frame pid=%d seq=%llu fault=0x%llx\n",
-			current->pid, (unsigned long long)req->seq,
-			(unsigned long long)req->fault_va);
-		ret = -EFAULT;
+	} else if (!ret) {
+		if (!deko_lookup_user_page_state(mm, req->fault_va, &page_gpa,
+						 &anon_exclusive)) {
+			pr_warn("Deko page fault service could not resolve executable leaf frame pid=%d seq=%llu fault=0x%llx\n",
+				current->pid, (unsigned long long)req->seq,
+				(unsigned long long)req->fault_va);
+			ret = -EFAULT;
+		} else {
+			resolved_pages = 1;
+		}
 	}
 	if (!ret && anon_exclusive) {
 		resolve_flags |= DEKO_PF_RESOLVE_F_PRIVATE_CANDIDATE;
@@ -4417,9 +5631,12 @@ out_response:
 			 DEKO_PF_RESOLUTION_NONE);
 	resp->page_flags = ret ? 0 : resolve_flags;
 	resp->page_gpa = ret ? 0 : page_gpa;
-	resp->page_len = ret ? 0 : PAGE_SIZE;
+	resp->page_len = ret ? 0 : resolved_pages << PAGE_SHIFT;
 	resp->backing_id = ret ? 0 : data_pin_token;
 	resp->backing_offset = ret || !data_pin_token ? 0 : req->page_va;
+	trace_deko_page_fault_service(req->reason, fault_around_pages,
+				      resolved_pages, ret,
+				      ktime_get_ns() - started_ns);
 
 	if (unlikely(ret))
 		pr_warn("page fault resolve failed pid=%d fault=0x%llx access=0x%x reason=%u ret=%d\n",
@@ -4528,6 +5745,7 @@ static int deko_handle_vmpl1_exit_reason(struct svsm_call *call,
 	switch (call->rax_out) {
 	case DEKO_SERVICE_APP_ENTER_OK:
 		{
+			bool owner_blocking_service = false;
 			bool ring_handled = false;
 			bool ring_present = false;
 
@@ -4535,17 +5753,42 @@ static int deko_handle_vmpl1_exit_reason(struct svsm_call *call,
 						      &ring_handled,
 						      &ring_present,
 						      exit_code,
+						      poller,
+						      &owner_blocking_service,
 						      pin_transition);
 			if (ret != 0)
 				return ret;
 			if (ring_present && poller && poller->task)
-				wake_up_process(poller->task);
+				deko_syscall_ring_wake_poller(poller);
 			if (ring_present) {
 				/*
 				 * A present syscall ring owns ENTER_OK delivery.
 				 * Falling through here can re-execute a stale
 				 * legacy syscall body after the poller already
-				 * completed the ring entry.
+				 * completed the ring entry.  This owner entry is
+				 * also the monitor-owned end of a bounded async
+				 * epoch. Rate-limit real scheduler safepoints by a
+				 * fixed wall-clock interval: the timer-service path
+				 * remains the primary liveness boundary, while a
+				 * fallback no longer yields once per syscall. Neither
+				 * this interval nor the poller's idle deadline depends
+				 * on labels, payload contents, or completion values.
+				 */
+				if (!*normal_exit && !owner_blocking_service &&
+				    deko_syscall_ring_owner_safepoint_due(poller)) {
+					migrate_disable();
+					local_irq_save(flags);
+					set_need_resched_current();
+					local_irq_restore(flags);
+					cond_resched();
+					migrate_enable();
+				}
+				/*
+				 * A contract-blocking service already passed through
+				 * Linux's scheduler.  Even an otherwise conditional
+				 * reschedule here can hand the freshly woken owner away
+				 * for a complete CFS slice, so do not add a second
+				 * scheduling point before relaunching VMPL1.
 				 */
 				break;
 			}
@@ -4593,8 +5836,24 @@ static int deko_handle_vmpl1_exit_reason(struct svsm_call *call,
 		return -EINVAL;
 	}
 
-	if (!*normal_exit)
+	if (!*normal_exit) {
+		/*
+		 * The monitor clears producer_state before every real VMPL2
+		 * scheduling boundary. Re-arm the performance hint only after that
+		 * service has completed and this owner is about to resume VMPL1, then
+		 * wake a poller that went idle while Linux was handling the boundary.
+		 * This state remains untrusted: the poller still validates and claims
+		 * a release-published READY entry before executing any syscall.
+		 */
+		if (poller && poller->task &&
+		    deko_syscall_ring_available(poller->ring)) {
+			WRITE_ONCE(poller->ring->producer_state,
+				   DEKO_RING_PRODUCER_ACTIVE);
+			smp_wmb();
+			deko_syscall_ring_wake_poller(poller);
+		}
 		call->rax = SVSM_EXTEND_CALL(SVSM_EXTEND_LAUNCH_APP);
+	}
 
 	return 0;
 }
@@ -4658,6 +5917,10 @@ void deko_proxy_loop(struct callback_head *work)
 			current->pid, current->tgid,
 			current->thread.kernel_vmpl1_rsp);
 	}
+	WRITE_ONCE(current->deko_data_alias_canary_target_valid, false);
+	current->deko_data_alias_canary_target_va = 0;
+	current->deko_data_alias_canary_original_pte = 0;
+	current->deko_data_alias_canary_foreign_pfn_bits = 0;
 
 	current->is_monitored = true;
 	pr_info("Deko proxy loop start pid=%d tgid=%d comm=%s task=%px current_cpu=%u monitored=%d launch_type=%u\n",
@@ -4725,15 +5988,10 @@ void deko_proxy_loop(struct callback_head *work)
 	if (unlikely(errno < 0))
 		goto err_loop;
 
-	errno = deko_syscall_ring_poller_start(&poller, buf);
-	if (unlikely(errno < 0)) {
-		pr_err("Failed to start Deko syscall ring poller pid=%d err=%d\n",
-		       current->pid, errno);
-		goto err_loop;
-	}
-
 	/* Application main loop. */
 	for (;;) {
+		bool start_poller_after_service = false;
+
 		iteration++;
 		if (fatal_signal_pending(current)) {
 			errno = -EINTR;
@@ -4811,9 +6069,34 @@ void deko_proxy_loop(struct callback_head *work)
 			goto err_loop;
 		}
 
+		if (!poller && call.rax_out == DEKO_SERVICE_APP_ENTER_OK)
+			start_poller_after_service =
+				deko_syscall_ring_needs_poller(buf);
+
 		errno = deko_handle_vmpl1_exit_reason(
 			&call, buf, &normal_exit, &exit_code, poller,
 			&pin_transition);
+		if (!errno && !normal_exit && start_poller_after_service) {
+			errno = deko_syscall_ring_poller_start(&poller, buf);
+			if (unlikely(errno < 0)) {
+				pr_warn_ratelimited("Failed to lazily start Deko syscall ring poller pid=%d err=%d; retaining synchronous owner service\n",
+						    current->pid, errno);
+				errno = 0;
+			} else if (poller && poller->task &&
+				   deko_syscall_ring_available(poller->ring)) {
+				/*
+				 * The owner already completed the request that triggered
+				 * activation.  Publish the normal producer epoch before
+				 * relaunch so the new worker is awake for the next eligible
+				 * request; VMPL0 will narrow or retire this hint at syscall
+				 * entry exactly as it does for an eagerly created poller.
+				 */
+				WRITE_ONCE(poller->ring->producer_state,
+					   DEKO_RING_PRODUCER_ACTIVE);
+				smp_wmb();
+				deko_syscall_ring_wake_poller(poller);
+			}
+		}
 		if (!errno && !normal_exit && call.rax_out == DEKO_TIMER_SERVICE &&
 		    READ_ONCE(current->thread.deko_aspace_pending_op))
 			errno = deko_process_pending_aspace_op();
@@ -4833,6 +6116,7 @@ void deko_proxy_loop(struct callback_head *work)
 err_loop:
 	if (iteration_cpu_pinned)
 		migrate_enable();
+	deko_cleanup_data_alias_canary();
 
 	if (normal_exit)
 		pr_debug("Deko proxy loop normal exit pid=%d tgid=%d comm=%s iter=%llu rax_out=0x%llx errno=%d\n",
