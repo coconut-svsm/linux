@@ -50,11 +50,10 @@ enum deko_new_app_type {
 #define DEKO_PF_REQ_F_FAULT_AROUND (1u << 0)
 #define DEKO_PF_REQ_FAULT_AROUND_PAGES_SHIFT 1
 #define DEKO_PF_REQ_FAULT_AROUND_PAGES_MASK \
-	(0x1ffu << DEKO_PF_REQ_FAULT_AROUND_PAGES_SHIFT)
-#define DEKO_PF_FAULT_AROUND_MAX_PAGES 256UL
+	(0x3fu << DEKO_PF_REQ_FAULT_AROUND_PAGES_SHIFT)
+#define DEKO_PF_FAULT_AROUND_MAX_PAGES 32UL
 #define DEKO_ASPACE_OP_REQ_VERSION_V1 1
 #define DEKO_EXEC_RANGE_READY_REQ_VERSION_V1 1
-#define DEKO_IMMUTABLE_RANGE_READY_REQ_VERSION_V1 1
 #define DEKO_EXEC_RANGE_UNLIFT_REQ_VERSION_V1 1
 #define DEKO_MAX_BASE_REGIONS 96
 #define DEKO_REPORT_APP_LIFECYCLE 0
@@ -303,19 +302,6 @@ struct deko_exec_range_ready_req {
 	u64 start_va;
 	u64 end_va;
 	u64 lifted_pages;
-} __attribute__((aligned(8)));
-
-struct deko_immutable_range_ready_req {
-	u16 version;
-	u16 flags;
-	u32 req_size;
-	u32 pid;
-	u32 tgid;
-	u64 start_va;
-	u64 end_va;
-	u64 first_page_gpa;
-	u64 page_count;
-	u64 admitted_pages;
 } __attribute__((aligned(8)));
 
 struct deko_exec_range_unlift_req {
@@ -849,7 +835,6 @@ extern phys_addr_t get_anything_pa(void *vaddr);
 #define SVSM_EXTEND_EXEC_RANGE_READY 13
 #define SVSM_EXTEND_EXEC_RANGE_UNLIFT 14
 #define SVSM_EXTEND_BENCH_PROBES 15
-#define SVSM_EXTEND_IMMUTABLE_RANGE_READY 19
 
 #ifdef CONFIG_AMD_MEM_ENCRYPT
 

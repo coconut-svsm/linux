@@ -345,13 +345,6 @@ struct deko_exec_range_ready_call_args {
 	unsigned long end;
 };
 
-struct deko_immutable_range_ready_call_args {
-	unsigned long start;
-	unsigned long end;
-	u64 first_page_gpa;
-	unsigned long page_count;
-};
-
 struct deko_exec_range_unlift_call_args {
 	unsigned long start;
 	unsigned long end;
@@ -429,9 +422,6 @@ static int deko_prepare_monitor_migration_call(struct svsm_call *call,
 					       struct svsm_ca *caa, void *arg);
 static int deko_prepare_exec_range_ready_call(struct svsm_call *call,
 					     struct svsm_ca *caa, void *arg);
-static int deko_prepare_immutable_range_ready_call(struct svsm_call *call,
-						  struct svsm_ca *caa,
-						  void *arg);
 static int deko_prepare_exec_range_unlift_call(struct svsm_call *call,
 					       struct svsm_ca *caa, void *arg);
 static int deko_prepare_aspace_call(struct svsm_call *call,
@@ -531,30 +521,6 @@ static int deko_prepare_exec_range_ready_call(struct svsm_call *call,
 
 	call->rax = SVSM_EXTEND_CALL(SVSM_EXTEND_EXEC_RANGE_READY);
 
-	return 0;
-}
-
-static int deko_prepare_immutable_range_ready_call(struct svsm_call *call,
-						  struct svsm_ca *caa,
-						  void *arg)
-{
-	struct deko_immutable_range_ready_call_args *range = arg;
-	struct deko_immutable_range_ready_req *req;
-
-	BUILD_BUG_ON(sizeof(*req) > sizeof(caa->svsm_buffer));
-	req = (struct deko_immutable_range_ready_req *)caa->svsm_buffer;
-	memset(req, 0, sizeof(*req));
-	req->version = DEKO_IMMUTABLE_RANGE_READY_REQ_VERSION_V1;
-	req->req_size = sizeof(*req);
-	req->flags = DEKO_EXEC_RANGE_F_PRIVATE_CANDIDATE;
-	req->pid = current->pid;
-	req->tgid = current->tgid;
-	req->start_va = range->start;
-	req->end_va = range->end;
-	req->first_page_gpa = range->first_page_gpa;
-	req->page_count = range->page_count;
-
-	call->rax = SVSM_EXTEND_CALL(SVSM_EXTEND_IMMUTABLE_RANGE_READY);
 	return 0;
 }
 
@@ -806,43 +772,6 @@ static int deko_notify_monitor_exec_range_ready(unsigned long start,
 
 	pr_debug("Deko %s exec range lifted pid=%d tgid=%d range=[0x%lx-0x%lx)\n",
 		 reason, current->pid, current->tgid, start, end);
-	return 0;
-}
-
-static int deko_notify_monitor_immutable_range_ready(
-	unsigned long start, unsigned long end, u64 first_page_gpa,
-	unsigned long page_count, const char *reason)
-{
-	struct deko_immutable_range_ready_call_args args = {
-		.start = start,
-		.end = end,
-		.first_page_gpa = first_page_gpa,
-		.page_count = page_count,
-	};
-	struct svsm_call call = { 0 };
-	int ret;
-
-	if (!current->is_monitored)
-		return 0;
-	if (!start || start >= end || !page_count ||
-	    page_count > DEKO_PF_FAULT_AROUND_MAX_PAGES ||
-	    end - start != page_count << PAGE_SHIFT)
-		return -EINVAL;
-
-	ret = deko_svsm_call_locked(&call,
-				    deko_prepare_immutable_range_ready_call,
-				    &args);
-	if (ret < 0) {
-		pr_err("Deko %s immutable range admission failed pid=%d tgid=%d range=[0x%lx-0x%lx) pages=%lu ret=%d\n",
-		       reason, current->pid, current->tgid, start, end,
-		       page_count, ret);
-		return ret;
-	}
-	/*
-	 * The monitor service is all-or-error.  Do not inspect the per-CPU CAA
-	 * buffer after deko_svsm_call_locked() drops the migration lock: another
-	 * caller on this CPU could already have reused it.
-	 */
 	return 0;
 }
 
@@ -1361,7 +1290,8 @@ struct deko_syscall_body {
 	u64 r9;
 	u64 rcx;
 	u64 r11;
-	u64 user_rsp;
+	/* Frozen monitor ABI: byte 0x48 carries the active guest CR3. */
+	u64 cr3;
 };
 
 static int deko_run_data_alias_canary(struct deko_syscall_body *syscall_body,
@@ -2103,91 +2033,16 @@ static int deko_pin_prefault_user_range(struct mm_struct *mm,
 	return 0;
 }
 
-/*
- * The exec span is reserved for complete ELF images.  Admit only the
- * non-writable, non-executable, private file pieces of that image as eager
- * immutable data.  This deliberately excludes generic file mappings and
- * writable initialized data.
- */
-static bool deko_range_is_immutable_exec_image(struct mm_struct *mm,
-					       unsigned long start_addr,
-					       unsigned long end_addr)
-{
-	struct vm_area_struct *vma;
-	unsigned long span_base;
-	unsigned long span_end;
-	bool eligible = false;
-
-	if (!mm || start_addr >= end_addr ||
-	    !READ_ONCE(mm->deko_exec_span))
-		return false;
-
-	span_base = READ_ONCE(mm->deko_exec_span_base);
-	if (check_add_overflow(span_base, DEKO_EXEC_SPAN_SIZE, &span_end) ||
-	    start_addr < span_base || end_addr > span_end)
-		return false;
-
-	mmap_read_lock(mm);
-	vma = find_vma(mm, start_addr);
-	if (vma && start_addr >= vma->vm_start && end_addr <= vma->vm_end &&
-	    vma->vm_file && is_cow_mapping(vma->vm_flags) &&
-	    (vma->vm_flags & VM_READ) && (vma->vm_flags & VM_LOCKED) &&
-	    !(vma->vm_flags & (VM_WRITE | VM_EXEC | VM_SHARED | VM_IO |
-			       VM_PFNMAP | VM_MIXEDMAP)))
-		eligible = true;
-	mmap_read_unlock(mm);
-
-	return eligible;
-}
-
-static int deko_admit_immutable_exec_image_range(struct mm_struct *mm,
-						 unsigned long start_addr,
-						 unsigned long end_addr,
-						 const char *reason)
-{
-	unsigned long cur = start_addr;
-
-	while (cur < end_addr) {
-		unsigned long leaf_end = ALIGN(cur + 1, PMD_SIZE);
-		unsigned long remaining = (end_addr - cur) >> PAGE_SHIFT;
-		unsigned long leaf_pages = (leaf_end - cur) >> PAGE_SHIFT;
-		unsigned long requested = min3(remaining, leaf_pages,
-					       (unsigned long)DEKO_PF_FAULT_AROUND_MAX_PAGES);
-		unsigned long admitted_pages = 1;
-		u64 first_token;
-		u64 first_page_gpa;
-		int ret;
-
-		if (!requested)
-			return -EINVAL;
-		if (requested == 1) {
-			ret = deko_pin_private_data_page(mm, cur, &first_token,
-						 &first_page_gpa);
-		} else {
-			ret = deko_pin_private_data_fault_around(
-				mm, cur, requested, &first_token,
-				&first_page_gpa, &admitted_pages);
-		}
-		if (ret < 0 || !admitted_pages || admitted_pages > requested)
-			return ret < 0 ? ret : -EFAULT;
-		ret = deko_notify_monitor_immutable_range_ready(
-			cur, cur + (admitted_pages << PAGE_SHIFT),
-			first_page_gpa, admitted_pages, reason);
-		if (ret < 0)
-			return ret;
-		cur += admitted_pages << PAGE_SHIFT;
-	}
-	return 0;
-}
-
 static int eager_fault_user_range(struct mm_struct *mm,
 				  unsigned long start_addr,
 				  unsigned long length, unsigned long prot,
 				  const char *reason)
 {
 	unsigned long end_addr;
-	bool immutable_exec_image;
 	int ret;
+
+	if (READ_ONCE(deko_no_eager_fault))
+		return 0;
 
 	if (!mm || !length || !prot)
 		return 0;
@@ -2199,11 +2054,6 @@ static int eager_fault_user_range(struct mm_struct *mm,
 	start_addr = PAGE_ALIGN_DOWN(start_addr);
 
 	if (start_addr >= end_addr)
-		return 0;
-
-	immutable_exec_image = prot == PROT_READ &&
-		deko_range_is_immutable_exec_image(mm, start_addr, end_addr);
-	if (READ_ONCE(deko_no_eager_fault) && !immutable_exec_image)
 		return 0;
 
 	deko_clamp_file_tail_populate_range(mm, start_addr, &end_addr, prot,
@@ -2224,19 +2074,8 @@ static int eager_fault_user_range(struct mm_struct *mm,
 		return ret;
 	}
 
-	/*
-	 * FOLL_WRITE creates a context-private COW frame without changing the R--
-	 * VMA permission.  VMPL0 later authenticates and write-protects that exact
-	 * pinned frame before VMPL1 can consume it.
-	 */
-	if (immutable_exec_image && current->is_monitored)
-		ret = deko_admit_immutable_exec_image_range(mm, start_addr,
-						     end_addr, reason);
-	else
-		ret = deko_pin_prefault_user_range(mm, start_addr, end_addr,
-						   immutable_exec_image ?
-							   prot | PROT_WRITE : prot,
-						   reason);
+	ret = deko_pin_prefault_user_range(mm, start_addr, end_addr, prot,
+					   reason);
 	if (ret < 0) {
 		pr_err("Prefault range failed for %s: start=0x%lx end=0x%lx length=0x%lx prot=0x%lx ret=%d\n",
 			reason, start_addr, end_addr, length, prot, ret);
@@ -2592,7 +2431,8 @@ static void deko_fill_vmpl1_syscall_pt_regs(struct pt_regs *regs,
 	regs->r11 = body->r11;
 	regs->ip = body->rcx;
 	regs->flags = body->r11;
-	regs->sp = body->user_rsp;
+	/* The monitor saves user RSP in the shared per-CPU scratch slot. */
+	regs->sp = this_cpu_read(deko_user_rsp);
 	regs->cs = __USER_CS;
 	regs->ss = __USER_DS;
 }
@@ -3049,7 +2889,7 @@ static int deko_app_handle_system_calls(
 
 	override_current_regs =
 		deko_lifecycle_syscall_needs_vmpl1_pt_regs(syscall_nr) &&
-		syscall_body->user_rsp;
+		tmp_regs.sp;
 	if (override_current_regs) {
 		current_regs = current_pt_regs();
 		saved_current_regs = *current_regs;
@@ -4716,7 +4556,6 @@ static int deko_pin_private_data_fault_around(struct mm_struct *mm,
 	long pinned;
 	int locked = 1;
 	int ret = 0;
-	bool immutable_exec_image;
 
 	if (!mm || max_pages < 2 ||
 	    max_pages > DEKO_PF_FAULT_AROUND_MAX_PAGES ||
@@ -4743,9 +4582,6 @@ static int deko_pin_private_data_fault_around(struct mm_struct *mm,
 		ret = -EINVAL;
 		goto out_free_arrays;
 	}
-	immutable_exec_image =
-		deko_range_is_immutable_exec_image(mm, start_addr, end_addr);
-
 	mmap_read_lock(mm);
 	vma = find_vma(mm, start_addr);
 	if (!vma || start_addr < vma->vm_start ||
@@ -4757,26 +4593,17 @@ static int deko_pin_private_data_fault_around(struct mm_struct *mm,
 	end_addr = min(end_addr, vma->vm_end);
 	mmap_read_unlock(mm);
 
-	if (immutable_exec_image) {
-		/*
-		 * Immutable image pages were eagerly materialized. They are preserved
-		 * and measured rather than zeroed, so present successors are eligible
-		 * for the same bounded transaction.
-		 */
-		candidate_pages = (end_addr - start_addr) >> PAGE_SHIFT;
-	} else {
-		/*
-		 * Anonymous admission retains the absent-prefix rule: a present
-		 * successor may contain application state and must not be re-zeroed.
-		 */
-		for (page = start_addr + PAGE_SIZE; page < end_addr;
-		     page += PAGE_SIZE) {
-			int present = deko_user_leaf_present_4k(mm, page);
+	/*
+	 * Anonymous admission retains the absent-prefix rule: a present
+	 * successor may contain application state and must not be re-zeroed.
+	 */
+	for (page = start_addr + PAGE_SIZE; page < end_addr;
+	     page += PAGE_SIZE) {
+		int present = deko_user_leaf_present_4k(mm, page);
 
-			if (present != 0)
-				break;
-			candidate_pages++;
-		}
+		if (present != 0)
+			break;
+		candidate_pages++;
 	}
 
 	/*
