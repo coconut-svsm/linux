@@ -37,6 +37,9 @@
 #include <linux/local_lock.h>
 #include <linux/mutex.h>
 #include <linux/irqflags.h>
+#include <linux/interrupt.h>
+#include <linux/io.h>
+#include <linux/pci.h>
 #include <linux/sizes.h>
 #include <linux/smp.h>
 #include <linux/socket.h>
@@ -119,6 +122,8 @@ static bool deko_no_eager_fault = true;
 static bool deko_pin_proxy_task = true;
 static bool deko_syscall_ring_enabled;
 static bool deko_ring_poll;
+static bool deko_ring_msi;
+static unsigned int deko_ring_msi_spin_us = 20;
 /*
  * Test-only VMPL2 adversary hook.  It is disabled by default and never asks
  * VMPL0 to relax a check: when enabled, a magic getpid request can copy a
@@ -252,6 +257,23 @@ static int __init deko_ring_poll_setup(char *str)
 	return kstrtobool(str, &deko_ring_poll) == 0;
 }
 __setup("deko_ring_poll=", deko_ring_poll_setup);
+
+static int __init deko_ring_msi_setup(char *str)
+{
+	return kstrtobool(str, &deko_ring_msi) == 0;
+}
+__setup("deko_ring_msi=", deko_ring_msi_setup);
+
+static int __init deko_ring_msi_spin_us_setup(char *str)
+{
+	unsigned int value;
+
+	if (kstrtouint(str, 0, &value) || value > 200)
+		return 0;
+	deko_ring_msi_spin_us = value;
+	return 1;
+}
+__setup("deko_ring_msi_spin_us=", deko_ring_msi_spin_us_setup);
 
 static int __init deko_exit_report_setup(char *str)
 {
@@ -1434,10 +1456,13 @@ struct deko_ring_poller {
 	wait_queue_head_t completion_wait;
 	wait_queue_head_t work_wait;
 	atomic_t work_seq;
+	int msi_slot;
 	u64 last_owner_safepoint_ns;
 	bool stop;
 	bool started;
 };
+
+#include "deko-msi.h"
 
 struct deko_page_fault_progress {
 	u64 fault_va;
@@ -3378,7 +3403,10 @@ static int deko_syscall_ring_poller_main(void *data)
 {
 	struct deko_ring_poller *poller = data;
 	struct deko_syscall_ring *ring = poller->ring;
+	struct deko_ring_msi_control *msi;
 	u64 idle_since = rdtsc_ordered();
+	u64 msi_last_work = idle_since;
+	u64 msi_spin_cycles = (u64)tsc_khz * READ_ONCE(deko_ring_msi_spin_us) / 1000;
 	unsigned int resched_ticks = 0;
 	char comm[TASK_COMM_LEN] = {};
 #ifdef DEKO_POLLER_METRICS
@@ -3399,6 +3427,7 @@ static int deko_syscall_ring_poller_main(void *data)
 	 * poller's pid after the owner has already reclaimed the application.
 	 */
 	current->is_monitored = false;
+	msi = deko_msi_attach(poller);
 #ifdef DEKO_POLLER_METRICS
 	metrics_start_cycles = rdtsc_ordered();
 	task_cputime_adjusted(current, &metrics_start_utime_ns,
@@ -3452,6 +3481,10 @@ static int deko_syscall_ring_poller_main(void *data)
 		WRITE_ONCE(ring->poller_heartbeat, now);
 
 		if (made_progress) {
+			if (msi) {
+				msi_last_work = now;
+				WRITE_ONCE(msi->progress_batches, msi->progress_batches + 1);
+			}
 #ifdef DEKO_POLLER_METRICS
 			metrics_iterations_with_work++;
 #endif
@@ -3468,6 +3501,61 @@ static int deko_syscall_ring_poller_main(void *data)
 			if ((resched_ticks &
 			     (DEKO_RING_POLLER_RESCHED_INTERVAL - 1)) == 0)
 				cond_resched();
+		}
+
+		if (msi && smp_load_acquire(&msi->enabled)) {
+			DEFINE_WAIT(wait);
+			int work_seq;
+
+			/* Empty IRQs and timeout checks never renew the spin budget. */
+			if (now >= msi_last_work && now - msi_last_work < msi_spin_cycles) {
+				cpu_relax();
+				cond_resched();
+				continue;
+			}
+			work_seq = atomic_read(&poller->work_seq);
+			/* The owner joins and explicitly wakes this infrastructure task.
+			 * Killable sleep also receives the thread group's fatal-signal
+			 * wake. The loop retires the worker before serving more requests.
+			 * TASK_NOLOAD avoids charging idle infrastructure to load average.
+			 * Device, owner and teardown wakes use TASK_NORMAL. */
+			prepare_to_wait(&poller->work_wait, &wait,
+					TASK_KILLABLE | TASK_NOLOAD);
+			WRITE_ONCE(ring->poller_state, DEKO_POLLER_ASLEEP);
+			smp_store_release(&msi->parked, 1);
+			smp_mb();
+			/* Pair with publication/barrier/parked in the producer. An IRQ
+			 * after this check makes the task runnable before schedule(). */
+			if (!READ_ONCE(poller->stop) &&
+			    !READ_ONCE(poller->owner->exit_state) &&
+			    !(READ_ONCE(poller->owner->flags) & PF_EXITING) &&
+			    !fatal_signal_pending(poller->owner) &&
+			    !fatal_signal_pending(current) &&
+			    smp_load_acquire(&msi->enabled) &&
+			    atomic_read(&poller->work_seq) == work_seq &&
+			    !deko_syscall_ring_has_poller_wake_work(ring)) {
+				WRITE_ONCE(msi->sleeps, msi->sleeps + 1);
+				schedule();
+				/* Count actual scheduler returns, not arm/recheck aborts.
+				 * "Spurious" means no worker-eligible work at this resume;
+				 * empty-ring wakes are a subset. Neither class asserts the
+				 * cause of the wake or influences the next drain attempt. */
+				{
+					bool empty = smp_load_acquire(&ring->head) ==
+						     smp_load_acquire(&ring->tail);
+
+					WRITE_ONCE(msi->wakes, msi->wakes + 1);
+					if (empty)
+						WRITE_ONCE(msi->empty_ring_wakes,
+							   msi->empty_ring_wakes + 1);
+					if (empty || !deko_syscall_ring_has_poller_wake_work(ring))
+						WRITE_ONCE(msi->spurious_wakes,
+							   msi->spurious_wakes + 1);
+				}
+			}
+			finish_wait(&poller->work_wait, &wait);
+			smp_store_release(&msi->parked, 0);
+			continue;
 		}
 
 		/*
@@ -3578,6 +3666,7 @@ static int deko_syscall_ring_poller_main(void *data)
 				metrics_end_stime_ns), USER_HZ);
 	}
 #endif
+	deko_msi_detach(poller);
 	WRITE_ONCE(ring->poller_state, DEKO_POLLER_ASLEEP);
 	WRITE_ONCE(ring->poller_heartbeat, 0);
 	wake_up_all(&poller->completion_wait);
@@ -3671,6 +3760,7 @@ static int deko_syscall_ring_poller_start(struct deko_ring_poller **poller_out,
 	init_waitqueue_head(&poller->completion_wait);
 	init_waitqueue_head(&poller->work_wait);
 	atomic_set(&poller->work_seq, 0);
+	poller->msi_slot = -1;
 	poller->last_owner_safepoint_ns = ktime_get_mono_fast_ns();
 
 	poller->buf = buf;
