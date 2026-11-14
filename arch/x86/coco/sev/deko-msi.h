@@ -7,6 +7,7 @@
 #define DEKO_MSI_BAR0 0x80001000ULL
 #define DEKO_RING_MSI_MAGIC 0x444d5349U
 #define DEKO_RING_MSI_OFFSET 0xa20
+static_assert(sizeof(struct deko_syscall_ring) == DEKO_RING_MSI_OFFSET);
 
 struct deko_ring_msi_control {
 	u32 magic;
