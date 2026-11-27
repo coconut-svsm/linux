@@ -21,6 +21,12 @@
 #include <linux/atomic.h>
 #include <linux/file.h>
 #include <linux/futex.h>
+
+/* Deko engine-emulated futex pseudo-operations (see deko_futex_proxy()). */
+static void deko_futex_forget_current(void);
+#define DEKO_FUTEX_PROXY_BLOCK 0x44454b7eUL
+#define DEKO_FUTEX_PROXY_WAKE 0x44454b7fUL
+
 #include <linux/hashtable.h>
 #include <linux/fs.h>
 #include <linux/magic.h>
@@ -2068,6 +2074,8 @@ deko_ring_entry_blocks_by_contract(const struct deko_syscall_entry *entry)
 		       !deko_ring_fd_operation_is_poll_safe(
 			       READ_ONCE(entry->di));
 	case __NR_futex:
+		if (READ_ONCE(entry->si) == DEKO_FUTEX_PROXY_BLOCK)
+			return true;
 		switch (READ_ONCE(entry->si) & FUTEX_CMD_MASK) {
 		case FUTEX_WAIT:
 		case FUTEX_WAIT_BITSET:
@@ -3050,6 +3058,7 @@ void deko_task_exit(void)
 {
 	int ret;
 
+	deko_futex_forget_current();
 	if (!deko_exit_report || !current->is_monitored)
 		return;
 
@@ -3066,6 +3075,238 @@ void deko_task_exit(void)
 			current->pid, current->tgid, current->comm, ret);
 }
 EXPORT_SYMBOL_GPL(deko_task_exit);
+
+/*
+ * Engine-emulated futex for protected tasks.
+ *
+ * The futex word lives in protected memory that Linux cannot read. VMPL1
+ * compares it and keeps the wait queues; Linux only blocks the waiting proxy
+ * task and wakes the proxy tasks that VMPL1 names. The two pseudo-operations
+ * reach the proxy as futex(2) calls whose command bits are invalid for a
+ * real futex, so a kernel without this proxy returns -ENOSYS.
+ *
+ *   BLOCK: di = ticket, dx = timeout kind, r10 = seconds, r8 = nanoseconds
+ *   WAKE:  di = alias pointer to struct deko_futex_wake[dx], dx = count
+ *
+ * Linux decides only when a blocked proxy returns (availability). A ticket
+ * names one engine wait, so a late or repeated wake cannot end a later wait.
+ */
+#define DEKO_FUTEX_TIMEOUT_NONE 0
+#define DEKO_FUTEX_TIMEOUT_REL_MONO 1
+#define DEKO_FUTEX_TIMEOUT_ABS_MONO 2
+#define DEKO_FUTEX_TIMEOUT_ABS_REAL 3
+#define DEKO_FUTEX_WAKE_MAX 256
+
+struct deko_futex_wake {
+	u32 tid;
+	u32 reserved;
+	u64 ticket;
+};
+
+struct deko_futex_slot {
+	pid_t tgid;
+	u64 ticket;
+	bool woken;
+	struct task_struct *waiter;
+};
+
+static DEFINE_SPINLOCK(deko_futex_lock);
+static DEFINE_XARRAY(deko_futex_slots);
+
+static bool deko_is_futex_proxy_op(unsigned long nr, u64 op)
+{
+	return nr == __NR_futex &&
+	       (op == DEKO_FUTEX_PROXY_BLOCK || op == DEKO_FUTEX_PROXY_WAKE);
+}
+
+static long deko_futex_proxy_block(u64 ticket, u64 kind, u64 sec, u64 nsec)
+{
+	struct deko_futex_slot *slot, *fresh;
+	enum hrtimer_mode mode = HRTIMER_MODE_ABS;
+	clockid_t clock = CLOCK_MONOTONIC;
+	ktime_t expires = 0;
+	bool woken;
+	long ret = 0;
+
+	switch (kind) {
+	case DEKO_FUTEX_TIMEOUT_NONE:
+		break;
+	case DEKO_FUTEX_TIMEOUT_REL_MONO:
+	case DEKO_FUTEX_TIMEOUT_ABS_MONO:
+	case DEKO_FUTEX_TIMEOUT_ABS_REAL:
+		if (nsec >= NSEC_PER_SEC || sec > (u64)KTIME_SEC_MAX)
+			return -EINVAL;
+		expires = ktime_set(sec, nsec);
+		if (kind == DEKO_FUTEX_TIMEOUT_REL_MONO)
+			expires = ktime_add_safe(ktime_get(), expires);
+		else if (kind == DEKO_FUTEX_TIMEOUT_ABS_REAL)
+			clock = CLOCK_REALTIME;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	fresh = kzalloc(sizeof(*fresh), GFP_KERNEL);
+	if (!fresh)
+		return -ENOMEM;
+
+	spin_lock(&deko_futex_lock);
+	slot = xa_load(&deko_futex_slots, current->pid);
+	if (slot && slot->ticket == ticket && slot->woken) {
+		/* The wake for this wait arrived before the proxy blocked. */
+		xa_erase(&deko_futex_slots, current->pid);
+		spin_unlock(&deko_futex_lock);
+		kfree(slot);
+		kfree(fresh);
+		return 0;
+	}
+	if (!slot) {
+		if (xa_err(xa_store(&deko_futex_slots, current->pid, fresh,
+				    GFP_ATOMIC))) {
+			spin_unlock(&deko_futex_lock);
+			kfree(fresh);
+			return -ENOMEM;
+		}
+		slot = fresh;
+		fresh = NULL;
+	}
+	slot->tgid = current->tgid;
+	slot->ticket = ticket;
+	slot->woken = false;
+	slot->waiter = current;
+	spin_unlock(&deko_futex_lock);
+	kfree(fresh);
+
+	for (;;) {
+		set_current_state(TASK_INTERRUPTIBLE);
+		if (READ_ONCE(slot->woken))
+			break;
+		if (signal_pending(current)) {
+			ret = -EINTR;
+			break;
+		}
+		if (kind == DEKO_FUTEX_TIMEOUT_NONE) {
+			schedule();
+			continue;
+		}
+		if (!schedule_hrtimeout_range_clock(&expires,
+						    current->timer_slack_ns,
+						    mode, clock)) {
+			ret = -ETIMEDOUT;
+			break;
+		}
+	}
+	__set_current_state(TASK_RUNNING);
+
+	spin_lock(&deko_futex_lock);
+	woken = slot->woken;
+	slot->waiter = NULL;
+	xa_erase(&deko_futex_slots, current->pid);
+	spin_unlock(&deko_futex_lock);
+	kfree(slot);
+	return woken ? 0 : ret;
+}
+
+static bool deko_futex_target_in_group(pid_t tid)
+{
+	struct task_struct *task;
+	bool same;
+
+	rcu_read_lock();
+	task = find_task_by_pid_ns(tid, &init_pid_ns);
+	same = task && same_thread_group(task, current);
+	rcu_read_unlock();
+	return same;
+}
+
+static long deko_futex_proxy_wake(u64 uaddr, u64 count)
+{
+	struct deko_futex_wake *wakes;
+	struct mm_struct *svc = READ_ONCE(current->thread.deko_svc_mm);
+	struct mm_struct *saved_mm = NULL;
+	unsigned long missing;
+	long woken = 0;
+	u64 i;
+
+	if (count == 0 || count > DEKO_FUTEX_WAKE_MAX)
+		return -EINVAL;
+	wakes = kmalloc_array(count, sizeof(*wakes), GFP_KERNEL);
+	if (!wakes)
+		return -ENOMEM;
+	/* Read the staged list through the service address space. */
+	if (svc)
+		saved_mm = deko_svc_mm_enter(svc);
+	missing = copy_from_user(wakes, (const void __user *)uaddr,
+				 count * sizeof(wakes[0]));
+	deko_svc_mm_exit(svc, saved_mm);
+	if (missing) {
+		kfree(wakes);
+		return -EFAULT;
+	}
+
+	for (i = 0; i < count; i++) {
+		struct deko_futex_slot *slot, *fresh = NULL;
+		pid_t tid = (pid_t)wakes[i].tid;
+
+		if (tid <= 0 || !deko_futex_target_in_group(tid))
+			continue;
+		fresh = kzalloc(sizeof(*fresh), GFP_KERNEL);
+		spin_lock(&deko_futex_lock);
+		slot = xa_load(&deko_futex_slots, tid);
+		if (slot && slot->tgid != current->tgid) {
+			spin_unlock(&deko_futex_lock);
+			kfree(fresh);
+			continue;
+		}
+		if (slot && slot->waiter) {
+			if (slot->ticket == wakes[i].ticket) {
+				WRITE_ONCE(slot->woken, true);
+				wake_up_process(slot->waiter);
+				woken++;
+			}
+		} else if (slot) {
+			/* A stale early wake: keep only the newest ticket. */
+			slot->ticket = wakes[i].ticket;
+			slot->woken = true;
+			woken++;
+		} else if (fresh && !xa_err(xa_store(&deko_futex_slots, tid,
+						     fresh, GFP_ATOMIC))) {
+			fresh->tgid = current->tgid;
+			fresh->ticket = wakes[i].ticket;
+			fresh->woken = true;
+			fresh = NULL;
+			woken++;
+		}
+		spin_unlock(&deko_futex_lock);
+		kfree(fresh);
+	}
+	kfree(wakes);
+	return woken;
+}
+
+static long deko_futex_proxy(struct deko_syscall_body *syscall_body)
+{
+	if (syscall_body->si == DEKO_FUTEX_PROXY_BLOCK)
+		return deko_futex_proxy_block(syscall_body->di, syscall_body->dx,
+					      syscall_body->r10,
+					      syscall_body->r8);
+	return deko_futex_proxy_wake(syscall_body->di, syscall_body->dx);
+}
+
+/* Drop a futex slot this task still owns (early wake that was never used). */
+static void deko_futex_forget_current(void)
+{
+	struct deko_futex_slot *slot;
+
+	spin_lock(&deko_futex_lock);
+	slot = xa_load(&deko_futex_slots, current->pid);
+	if (slot && !slot->waiter && slot->tgid == current->tgid)
+		xa_erase(&deko_futex_slots, current->pid);
+	else
+		slot = NULL;
+	spin_unlock(&deko_futex_lock);
+	kfree(slot);
+}
 
 static int deko_app_handle_system_calls_pre(
 	struct mm_struct *mm, const struct deko_syscall_body *syscall_body,
@@ -3207,10 +3448,41 @@ static int deko_app_handle_system_calls(
 	 * proxy call do_exit() after cleanup.
 	 */
 	if (is_exit_syscall(syscall_nr)) {
+		/*
+		 * A thread exit may carry the engine's CLONE_CHILD_CLEARTID wake
+		 * (si = WAKE, dx = alias records, r10 = count): Linux never saw
+		 * the protected tid word.
+		 */
+		if (syscall_nr == __NR_exit &&
+		    syscall_body->si == DEKO_FUTEX_PROXY_WAKE && syscall_body->r10)
+			deko_futex_proxy_wake(syscall_body->dx, syscall_body->r10);
+		/*
+		 * exit_group ends every thread of the protected context: mark the
+		 * group exit and kill the sibling proxies, which report their own
+		 * lifecycle exits as they die. This task unwinds its proxy loop.
+		 */
+		if (syscall_nr == __NR_exit_group) {
+			struct signal_struct *sig = current->signal;
+
+			spin_lock_irq(&current->sighand->siglock);
+			if (!(sig->flags & SIGNAL_GROUP_EXIT) &&
+			    !sig->group_exec_task) {
+				sig->group_exit_code =
+					(int)((syscall_body->di & 0xff) << 8);
+				sig->flags = SIGNAL_GROUP_EXIT;
+				zap_other_threads(current);
+			}
+			spin_unlock_irq(&current->sighand->siglock);
+		}
 		ret = exit_lifecycle_handler(current->mm, syscall_body->di);
 		if (ret < 0)
 			return ret;
 		syscall_body->ax = 0;
+		return 0;
+	}
+
+	if (deko_is_futex_proxy_op(syscall_nr, syscall_body->si)) {
+		syscall_body->ax = deko_futex_proxy(syscall_body);
 		return 0;
 	}
 
