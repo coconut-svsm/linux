@@ -1425,6 +1425,8 @@ int svsm_deko_load_policy(u32 domain_id, const void *buf, u64 len)
 
 	local_irq_restore(flags);
 	free_pages_exact(policy_buf, len);
+	if (!ret)
+		deko_heap_donate_policy_loaded();
 	return ret;
 }
 EXPORT_SYMBOL_GPL(svsm_deko_load_policy);
