@@ -27,6 +27,8 @@
 #include <linux/mm.h>
 #include <linux/mman.h>
 #include <linux/mm_types.h>
+#include <linux/shmem_fs.h>
+#include <asm/mmu_context.h>
 #include <linux/mnt_namespace.h>
 #include <linux/mmap_lock.h>
 #include <linux/ns_common.h>
@@ -43,6 +45,9 @@
 #include <linux/sizes.h>
 #include <linux/smp.h>
 #include <linux/socket.h>
+#include <linux/net.h>
+#include <net/sock.h>
+#include <net/tcp_states.h>
 #include <linux/slab.h>
 #include <linux/sched.h>
 #ifdef DEKO_POLLER_METRICS
@@ -1275,6 +1280,47 @@ EXPORT_SYMBOL_GPL(deko_domain_unbind);
 
 extern const sys_call_ptr_t sys_call_table[];
 
+#define DEKO_SYSCALL_MAX_RESTARTS 64
+
+static bool deko_syscall_wants_restart(long ret)
+{
+	return ret == -ERESTARTSYS || ret == -ERESTARTNOINTR ||
+	       ret == -ERESTARTNOHAND || ret == -ERESTART_RESTARTBLOCK;
+}
+
+/*
+ * A forwarded syscall never returns to user mode through Linux, so the
+ * return-to-user signal step that consumes the kernel-internal restart codes
+ * never runs and the protected application would see them as errno values.
+ * Do that step here: let get_signal() run pending signal work and default
+ * actions, then restart the call as Linux does when no handler is delivered.
+ * A protected context cannot take a Linux signal handler, so a signal that
+ * wants one ends the call with -EINTR (-ERESTARTNOINTR always restarts).
+ */
+static long deko_finish_interrupted_syscall(sys_call_ptr_t fn,
+					    struct pt_regs *regs, long ret)
+{
+	unsigned int restarts = 0;
+
+	while (deko_syscall_wants_restart(ret)) {
+		struct ksignal ksig;
+
+		if (fatal_signal_pending(current) ||
+		    ++restarts > DEKO_SYSCALL_MAX_RESTARTS)
+			return -EINTR;
+		if (restarts == 1)
+			pr_warn_ratelimited("Deko: restarting forwarded syscall nr=%lu after %ld pid=%d\n",
+					    regs->orig_ax, ret, current->pid);
+		if (get_signal(&ksig) && ret != -ERESTARTNOINTR)
+			return -EINTR;
+		if (ret == -ERESTART_RESTARTBLOCK)
+			ret = current->restart_block.fn(&current->restart_block);
+		else
+			ret = fn(regs);
+	}
+	return ret;
+}
+
 struct deko_syscall_entry {
 	u64 req_id;
 	u64 ax;
@@ -1494,36 +1540,259 @@ struct deko_migration_state {
 	bool pending;
 };
 
-/* Allocate a hidden reserced user VMA not visible to the application
- * provided as a communication channel between VMPL1 and VMPL2.
+/*
+ * The VMPL1/VMPL2 transport alias is a shared shmem mapping so that the same
+ * frames appear in two address spaces: the protected mm (where VMPL1 reads
+ * and writes them) and a per-proxy service mm.  Linux serves ordinary
+ * forwarded syscalls on the service mm, whose page tables are never frozen by
+ * VMPL0; only memory/process lifecycle calls touch the protected mm.
  */
-static int deko_alloc_hidden_user_alias(struct mm_struct *mm,
-					unsigned long *alias_addr,
-					unsigned long len)
+struct deko_alias_backing {
+	struct file *file;
+	unsigned long len;
+	struct vm_special_mapping svc_spec;
+};
+
+static struct mm_struct *deko_svc_mm_enter(struct mm_struct *svc);
+static void deko_svc_mm_exit(struct mm_struct *svc, struct mm_struct *old);
+
+/* Write-fault every alias page in mm so each PTE is present, dirty, young. */
+static int deko_alias_prefault(struct mm_struct *mm, unsigned long addr,
+			       unsigned long len)
 {
-	unsigned long addr;
+	unsigned long off;
 
-	if (!mm || !alias_addr || !len)
-		return -EINVAL;
+	for (off = 0; off < len; off += PAGE_SIZE) {
+		struct page *page = NULL;
+		int locked = 1;
+		long got;
 
-	addr = vm_mmap(NULL, 0, len, PROT_READ | PROT_WRITE,
-		       MAP_PRIVATE | MAP_ANONYMOUS, 0);
-	if (IS_ERR_VALUE(addr))
-		return (int)addr;
-
-	mm_populate(addr, len);
-	*alias_addr = addr;
-
+		mmap_read_lock(mm);
+		got = get_user_pages_remote(mm, addr + off, 1,
+					    FOLL_WRITE | FOLL_FORCE, &page,
+					    &locked);
+		if (locked)
+			mmap_read_unlock(mm);
+		if (got != 1)
+			return got < 0 ? (int)got : -EFAULT;
+		put_page(page);
+	}
 	return 0;
 }
 
-static void deko_free_hidden_user_alias(unsigned long alias_addr,
-					unsigned long len)
+static void deko_alias_backing_free(struct deko_alias_backing *b)
 {
-	if (!alias_addr || !len)
+	if (!b)
 		return;
+	if (b->file)
+		fput(b->file);
+	kfree(b);
+}
 
-	vm_munmap(alias_addr, len);
+/* Allocate a hidden reserved user VMA not visible to the application,
+ * provided as a communication channel between VMPL1 and VMPL2, and the
+ * matching service mm.
+ */
+static int deko_alloc_hidden_user_alias(struct mm_struct *mm,
+					unsigned long *alias_addr,
+					unsigned long len,
+					struct deko_alias_backing **backing_out,
+					struct mm_struct **svc_out)
+{
+	struct deko_alias_backing *b;
+	struct mm_struct *svc = NULL;
+	unsigned long addr;
+	int ret;
+
+	if (!mm || mm != current->mm || !alias_addr || !len || !backing_out ||
+	    !svc_out || (len & ~PAGE_MASK))
+		return -EINVAL;
+	*backing_out = NULL;
+	*svc_out = NULL;
+
+	b = kzalloc(sizeof(*b), GFP_KERNEL);
+	if (!b)
+		return -ENOMEM;
+	b->len = len;
+	b->file = shmem_file_setup("deko_alias", len, VM_NORESERVE);
+	if (IS_ERR(b->file)) {
+		ret = PTR_ERR(b->file);
+		b->file = NULL;
+		goto fail_backing;
+	}
+
+	/* Pick the address exactly like the former anonymous alias. */
+	addr = vm_mmap(NULL, 0, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, 0);
+	if (!IS_ERR_VALUE(addr)) {
+		unsigned long fixed = vm_mmap(b->file, addr, len,
+					      PROT_READ | PROT_WRITE,
+					      MAP_SHARED | MAP_FIXED, 0);
+
+		if (fixed != addr) {
+			vm_munmap(addr, len);
+			addr = IS_ERR_VALUE(fixed) ? fixed : (unsigned long)-EFAULT;
+		}
+	}
+	if (IS_ERR_VALUE(addr) || !addr) {
+		if (!addr)
+			addr = (unsigned long)-EFAULT;
+		ret = (int)addr;
+		pr_err("Deko alias setup failed at real mmap ret=%d\n", ret);
+		addr = 0;
+		goto fail_backing;
+	}
+	ret = deko_alias_prefault(mm, addr, len);
+	if (ret) {
+		pr_err("Deko alias setup failed at real prefault ret=%d\n", ret);
+		goto fail_real;
+	}
+
+	svc = mm_alloc();
+	if (!svc) {
+		ret = -ENOMEM;
+		goto fail_real;
+	}
+	/* exec normally sets these; the service mm mirrors the protected mm. */
+	svc->task_size = mm->task_size;
+	arch_pick_mmap_layout(svc, &current->signal->rlim[RLIMIT_STACK]);
+	/*
+	 * Map the same shmem pages into the service mm.  The PTEs are inserted
+	 * up front, so Linux's accesses never fault there; this mm is never
+	 * frozen by VMPL0, so no A/D bit must be pre-set.
+	 */
+	b->svc_spec.name = "[deko_alias]";
+	if (mmap_write_lock_killable(svc)) {
+		ret = -EINTR;
+		goto fail_svc;
+	}
+	{
+		struct vm_area_struct *vma;
+		unsigned long off;
+
+		vma = _install_special_mapping(svc, addr, len,
+					       VM_READ | VM_WRITE | VM_MAYREAD |
+					       VM_MAYWRITE | VM_SHARED |
+					       VM_MAYSHARE | VM_MIXEDMAP |
+					       VM_DONTEXPAND | VM_DONTDUMP,
+					       &b->svc_spec);
+		ret = IS_ERR(vma) ? PTR_ERR(vma) : 0;
+		for (off = 0; !ret && off < len; off += PAGE_SIZE) {
+			struct page *page;
+
+			page = shmem_read_mapping_page(b->file->f_mapping,
+						       off >> PAGE_SHIFT);
+			if (IS_ERR(page)) {
+				ret = PTR_ERR(page);
+				break;
+			}
+			ret = vm_insert_page(vma, addr + off, page);
+			put_page(page);
+		}
+	}
+	mmap_write_unlock(svc);
+	if (ret) {
+		pr_err("Deko alias setup failed at svc map ret=%d\n", ret);
+		goto fail_svc;
+	}
+
+	*alias_addr = addr;
+	*backing_out = b;
+	*svc_out = svc;
+	pr_info("Deko alias ready pid=%d addr=0x%lx svc_mm=%px\n", current->pid, addr, svc);
+	return 0;
+
+fail_svc:
+	mmput(svc);
+fail_real:
+	vm_munmap(addr, len);
+fail_backing:
+	deko_alias_backing_free(b);
+	return ret;
+}
+
+static void deko_free_hidden_user_alias(unsigned long alias_addr,
+					unsigned long len,
+					struct deko_alias_backing *backing,
+					struct mm_struct *svc)
+{
+	if (svc)
+		mmput(svc);
+	if (alias_addr && len)
+		vm_munmap(alias_addr, len);
+	deko_alias_backing_free(backing);
+}
+
+/*
+ * Exactly the calls for which VMPL0 opens the protected mm's frozen tree
+ * (memory/process lifecycle and MM control); every other forwarded call runs
+ * on the service mm.
+ */
+static bool deko_syscall_needs_real_mm(unsigned long nr)
+{
+	switch (nr) {
+	case __NR_mmap:
+	case __NR_brk:
+	case __NR_mprotect:
+	case __NR_munmap:
+	case __NR_mremap:
+	case __NR_clone:
+	case __NR_clone3:
+	case __NR_fork:
+	case __NR_vfork:
+	case __NR_exit:
+	case __NR_exit_group:
+	case __NR_madvise:
+	case __NR_prctl:
+	case __NR_arch_prctl:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/* Temporarily run the current task on svc; returns the mm to restore. */
+static struct mm_struct *deko_svc_mm_enter(struct mm_struct *svc)
+{
+	struct task_struct *tsk = current;
+	struct mm_struct *old = tsk->mm;
+	unsigned long flags;
+
+	if (!svc || !old || old == svc)
+		return NULL;
+	/*
+	 * Like execve(), move the task's scheduler MM CID from the old mm to
+	 * the new one; the scheduler indexes per-mm CID state by tsk->mm.
+	 */
+	sched_mm_cid_before_execve(tsk);
+	mmgrab(svc);
+	task_lock(tsk);
+	local_irq_save(flags);
+	tsk->active_mm = svc;
+	tsk->mm = svc;
+	switch_mm_irqs_off(old, svc, tsk);
+	local_irq_restore(flags);
+	task_unlock(tsk);
+	sched_mm_cid_after_execve(tsk);
+	return old;
+}
+
+static void deko_svc_mm_exit(struct mm_struct *svc, struct mm_struct *old)
+{
+	struct task_struct *tsk = current;
+	unsigned long flags;
+
+	if (!old)
+		return;
+	sched_mm_cid_before_execve(tsk);
+	task_lock(tsk);
+	local_irq_save(flags);
+	tsk->active_mm = old;
+	tsk->mm = old;
+	switch_mm_irqs_off(svc, old, tsk);
+	local_irq_restore(flags);
+	task_unlock(tsk);
+	sched_mm_cid_after_execve(tsk);
+	mmdrop(svc);
 }
 
 static inline bool is_exit_syscall(u64 syscall_num)
@@ -1717,6 +1986,56 @@ static bool deko_ring_fd_operation_is_poll_safe(u64 fd_num)
 	return safe;
 }
 
+/*
+ * A blocking sendto/recvfrom on a socket whose operation would complete now
+ * returns the same result with MSG_DONTWAIT: a stream send with room for the
+ * whole payload, a writable datagram socket, or a receive (without
+ * MSG_WAITALL) with data queued.  The poller may then run it with
+ * MSG_DONTWAIT and hand any -EAGAIN race back to the owner unchanged.
+ */
+static bool deko_ring_sock_completes_now(const struct deko_syscall_entry *entry)
+{
+	u64 syscall_num = READ_ONCE(entry->ax);
+	u64 fd_num = READ_ONCE(entry->di);
+	u64 len = READ_ONCE(entry->dx);
+	u64 flags = READ_ONCE(entry->r10);
+	struct socket *sock;
+	struct sock *sk;
+	bool ok = false;
+	int err;
+
+	if (syscall_num != __NR_sendto && syscall_num != __NR_recvfrom)
+		return false;
+	if (fd_num > INT_MAX || len > SZ_64K || (flags & MSG_WAITALL))
+		return false;
+	sock = sockfd_lookup((int)fd_num, &err);
+	if (!sock)
+		return false;
+	sk = sock->sk;
+	if (sk) {
+		if (syscall_num == __NR_sendto) {
+			if (sk->sk_type == SOCK_STREAM)
+				ok = READ_ONCE(sk->sk_state) == TCP_ESTABLISHED &&
+				     sk_stream_wspace(sk) >= (int)len;
+			else if (sk->sk_type == SOCK_DGRAM)
+				ok = sock_writeable(sk);
+		} else {
+			ok = !skb_queue_empty_lockless(&sk->sk_receive_queue);
+		}
+	}
+	sockfd_put(sock);
+	return ok;
+}
+
+static bool deko_ring_sock_needs_dontwait(const struct deko_syscall_entry *entry)
+{
+	u64 syscall_num = READ_ONCE(entry->ax);
+
+	return (syscall_num == __NR_sendto || syscall_num == __NR_recvfrom) &&
+	       (READ_ONCE(entry->r10) & MSG_DONTWAIT) == 0 &&
+	       !deko_ring_fd_operation_is_poll_safe(READ_ONCE(entry->di));
+}
+
 static bool
 deko_ring_entry_blocks_by_contract(const struct deko_syscall_entry *entry)
 {
@@ -1799,7 +2118,8 @@ deko_ring_poller_entry_eligible(const struct deko_syscall_entry *entry)
 	case __NR_sendto:
 		return (READ_ONCE(entry->r10) & MSG_DONTWAIT) != 0 ||
 		       deko_ring_fd_operation_is_poll_safe(
-			       READ_ONCE(entry->di));
+			       READ_ONCE(entry->di)) ||
+		       deko_ring_sock_completes_now(entry);
 	case __NR_sendfile:
 		return deko_ring_fd_operation_is_poll_safe(
 			       READ_ONCE(entry->di)) &&
@@ -2921,7 +3241,18 @@ static int deko_app_handle_system_calls(
 		*current_regs = tmp_regs;
 	}
 
-	sys_retval = syscall_fn(&tmp_regs);
+	{
+		struct mm_struct *svc = READ_ONCE(current->thread.deko_svc_mm);
+		struct mm_struct *saved_mm = NULL;
+
+		if (svc && !deko_syscall_needs_real_mm(syscall_nr))
+			saved_mm = deko_svc_mm_enter(svc);
+		sys_retval = syscall_fn(&tmp_regs);
+		sys_retval = deko_finish_interrupted_syscall(syscall_fn,
+							     &tmp_regs,
+							     sys_retval);
+		deko_svc_mm_exit(svc, saved_mm);
+	}
 	ret = deko_run_data_alias_canary(syscall_body, syscall_nr);
 	if (ret < 0)
 		sys_retval = ret;
@@ -3122,6 +3453,22 @@ static int deko_syscall_ring_complete_claimed(
 			WRITE_ONCE(entry->_reserved,
 				   READ_ONCE(entry->_reserved) &
 					   ~DEKO_SYSCALL_RING_ENTRY_FLAG_EPOLL_PEEK);
+			smp_store_release(&entry->state,
+					  DEKO_SYSCALL_RING_ENTRY_READY);
+			deko_syscall_ring_signal_owner(poller, true);
+			*requeued = true;
+			return 0;
+		}
+	} else if (from_poller && deko_ring_sock_needs_dontwait(entry)) {
+		/*
+		 * Eligible only because the socket operation completes now; run
+		 * it without blocking the poller.  The flag is added to this local
+		 * copy only, never to the published request.  If readiness was
+		 * lost, nothing was transferred: return the request to the owner.
+		 */
+		syscall_body.r10 |= MSG_DONTWAIT;
+		ret = deko_app_handle_system_calls(&syscall_body, pin_transition);
+		if (ret == 0 && (s64)syscall_body.ax == -EAGAIN) {
 			smp_store_release(&entry->state,
 					  DEKO_SYSCALL_RING_ENTRY_READY);
 			deko_syscall_ring_signal_owner(poller, true);
@@ -3427,6 +3774,8 @@ static int deko_syscall_ring_poller_main(void *data)
 	 * poller's pid after the owner has already reclaimed the application.
 	 */
 	current->is_monitored = false;
+	WRITE_ONCE(current->thread.deko_svc_mm,
+		   READ_ONCE(poller->owner->thread.deko_svc_mm));
 	msi = deko_msi_attach(poller);
 #ifdef DEKO_POLLER_METRICS
 	metrics_start_cycles = rdtsc_ordered();
@@ -5633,6 +5982,9 @@ static int deko_run_launch_iteration(struct svsm_call *call,
 
 	args.migration_version = generation;
 	ret = deko_svsm_call_locked(call, deko_prepare_launch_app_call, &args);
+	/* A bounded monitor Busy: the proxy loop reschedules and retries. */
+	if (ret == -EAGAIN)
+		return ret;
 	if (unlikely(ret < 0)) {
 		pr_err("Failed to perform call launch protocol for task %d, err: %d pending=%d current_cpu=%u staged_target=%u staged_gen=%llu committed_owner=%u committed_gen=%llu\n",
 		       current->pid, ret, migration->pending, current_cpu,
@@ -5802,7 +6154,10 @@ void deko_proxy_loop(struct callback_head *work)
 			      (u32)current->pid;
 	struct deko_shared_buf *buf = NULL;
 	unsigned long alias_addr = 0;
+	struct deko_alias_backing *alias_backing = NULL;
+	struct mm_struct *svc_mm = NULL;
 	bool normal_exit = false;
+	bool exit_reported = false;
 	bool adopting = false;
 	bool iteration_cpu_pinned = false;
 	int exit_code = 0;
@@ -5846,7 +6201,10 @@ void deko_proxy_loop(struct callback_head *work)
 		dw->launch_type);
 
 	errno = deko_alloc_hidden_user_alias(current->mm, &alias_addr,
-					     DEKO_DEFAULT_SHARED_BUF_SIZE);
+					     DEKO_DEFAULT_SHARED_BUF_SIZE,
+					     &alias_backing, &svc_mm);
+	if (!errno)
+		WRITE_ONCE(current->thread.deko_svc_mm, svc_mm);
 	if (errno < 0) {
 		pr_err("Failed to allocate hidden alias VMA for task %d, err: %d\n",
 		       current->pid, errno);
@@ -6020,6 +6378,14 @@ void deko_proxy_loop(struct callback_head *work)
 
 		if (unlikely(errno < 0) || normal_exit)
 			goto err_loop;
+		/*
+		 * A protected task can stay in this loop for its whole lifetime
+		 * (every forwarded call, fault and completion returns here).
+		 * Offer a voluntary scheduling point each round so this CPU
+		 * reports RCU quiescent states and does not stall expedited
+		 * grace periods on other CPUs.
+		 */
+		cond_resched();
 		if (call.rax_out == DEKO_PAGE_FAULT_SERVICE) {
 			errno = deko_track_page_fault_progress(
 				buf, &page_fault_progress);
@@ -6054,7 +6420,22 @@ err_inner_buf:
 err_alias:
 	vfree(buf);
 
-	deko_free_hidden_user_alias(alias_addr, DEKO_DEFAULT_SHARED_BUF_SIZE);
+	/*
+	 * An abnormal exit can leave the protected translation tree read-only to
+	 * Linux, e.g. when the monitor refuses the relaunch after a page-fault
+	 * service window that unlocked only the faulting path. The alias unmap
+	 * below writes those page tables, so report the exit first: the monitor's
+	 * exit handling restores Linux's access to them. A normal exit reaches
+	 * this point from a syscall window that already unlocked the tree.
+	 */
+	if (!normal_exit) {
+		exit_lifecycle_handler(current->mm, errno);
+		exit_reported = true;
+	}
+
+	WRITE_ONCE(current->thread.deko_svc_mm, NULL);
+	deko_free_hidden_user_alias(alias_addr, DEKO_DEFAULT_SHARED_BUF_SIZE,
+				    alias_backing, svc_mm);
 
 err_pin:
 	kfree(dw);
@@ -6071,7 +6452,8 @@ err_pin:
 	if (normal_exit)
 		do_exit((exit_code & 0xff) << 8);
 
-	exit_lifecycle_handler(current->mm, errno);
+	if (!exit_reported)
+		exit_lifecycle_handler(current->mm, errno);
 	do_exit(errno);
 }
 

@@ -529,6 +529,12 @@ struct thread_struct {
 	u64			deko_reset_started_ns;
 	u64			deko_warm_reset_count;
 	u16			deko_aspace_pending_op;
+	/*
+	 * Deko service address space: maps only the VMPL1/VMPL2 transport alias.
+	 * Ordinary forwarded syscalls run on it so Linux never walks the
+	 * monitor-frozen page tables of the protected mm.
+	 */
+	struct mm_struct	*deko_svc_mm;
 #endif
 
 #ifdef CONFIG_X86_USER_SHADOW_STACK

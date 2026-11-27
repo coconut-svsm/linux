@@ -19,6 +19,9 @@
 #include <linux/kernel.h>
 #include <linux/mm.h>
 #include <linux/cpumask.h>
+#include <linux/cpuhplock.h>
+#include <linux/delay.h>
+#include <linux/kexec.h>
 #include <linux/string.h>
 #include <linux/efi.h>
 #include <linux/platform_device.h>
@@ -73,6 +76,15 @@ static phys_addr_t deko_ifc_policy_engine_mem = 0;
  * for the fixed request and stage the policy bytes in guest memory instead.
  */
 #define DEKO_MAX_POLICY_BLOB_SIZE SZ_1M
+#define SNP_VMSA_BUSY_RETRIES 8
+/*
+ * A monitor Busy on a Deko launch can depend on another vCPU making progress
+ * (a contended translation epoch gate, a TLB shootdown). Return to the proxy
+ * loop, which re-enables interrupts and reschedules before it retries.
+ */
+#define DEKO_LAUNCH_BUSY_RETRIES 64
+#define SNP_VMSA_ACK_POLL_RETRIES 10000
+#define SNP_VMSA_TOMBSTONE_RETRIES 1024
 
 /* The base address for the trampoline code's physical address. */
 static phys_addr_t trampoline_pa_base = 0;
@@ -185,9 +197,22 @@ static unsigned long snp_tsc_freq_khz __ro_after_init;
 
 DEFINE_PER_CPU(struct sev_es_runtime_data *, runtime_data);
 DEFINE_PER_CPU(struct sev_es_save_area *, sev_vmsa);
+/* A new VMSA whose CREATE or AP_CREATE did not complete reliably. */
+static DEFINE_PER_CPU(struct sev_es_save_area *, sev_failed_vmsa);
+/* An old VMSA whose DELETE failed after a successful AP_CREATE. */
+static DEFINE_PER_CPU(struct sev_es_save_area *, sev_retired_vmsa);
+/* A new VMSA from allocation through publication, including crash paths. */
+static DEFINE_PER_CPU(struct sev_es_save_area *, sev_pending_vmsa);
+static bool snp_vmsa_shutdown;
 static DEFINE_PER_CPU(phys_addr_t, svsm_vmpl1_percpu_pa);
 static DEFINE_PER_CPU(unsigned long, svsm_vmpl1_ghcb_va);
 static DEFINE_PER_CPU(unsigned long, svsm_vmpl1_db_va);
+
+static void snp_set_pending_vmsa(unsigned int cpu, struct sev_es_save_area *vmsa)
+{
+	/* Publish before CREATE; publish other custody slots before clearing. */
+	smp_store_release(&per_cpu(sev_pending_vmsa, cpu), vmsa);
+}
 
 struct svsm_sev_trampoline_setup_req {
 	u64 syscall_enter_addr;
@@ -552,8 +577,16 @@ int svsm_perform_call_protocol(struct svsm_call *call)
 	struct ghcb_state state;
 	unsigned long flags;
 	struct ghcb *ghcb;
+	bool vmsa_lifecycle;
+	bool deko_launch;
+	unsigned int busy_retries = 0;
+	unsigned long total_retries = 0;
 	int ret;
 
+	vmsa_lifecycle = call->rax == SVSM_CORE_CALL(SVSM_CORE_CREATE_VCPU) ||
+			 call->rax == SVSM_CORE_CALL(SVSM_CORE_DELETE_VCPU) ||
+			 call->rax == SVSM_CORE_CALL(SVSM_CORE_QUERY_DELETED_VCPU);
+	deko_launch = call->rax == SVSM_EXTEND_CALL(SVSM_EXTEND_LAUNCH_APP);
 	flags = native_local_irq_save();
 
 	if (sev_cfg.ghcbs_initialized)
@@ -566,6 +599,38 @@ int svsm_perform_call_protocol(struct svsm_call *call)
 	do {
 		ret = ghcb ? svsm_perform_ghcb_protocol(ghcb, call) :
 			     __pi_svsm_perform_msr_protocol(call);
+		/*
+		 * Preserve INCOMPLETE continuation and other callers' retry
+		 * semantics. Only lifecycle BUSY is bounded; a full VMSA ledger
+		 * cannot make CPU bringup spin with interrupts disabled forever.
+		 */
+		if (ret == -EAGAIN && vmsa_lifecycle &&
+		    call->rax_out == SVSM_ERR_BUSY) {
+			if (++busy_retries >= SNP_VMSA_BUSY_RETRIES) {
+				ret = -EBUSY;
+				break;
+			}
+			cpu_relax();
+		} else if (ret == -EAGAIN && deko_launch &&
+			   call->rax_out == SVSM_ERR_BUSY) {
+			/* Leave ret as -EAGAIN for the caller to retry. */
+			if (++busy_retries >= DEKO_LAUNCH_BUSY_RETRIES)
+				break;
+			cpu_relax();
+		}
+		/*
+		 * Other calls retry with interrupts off until the monitor stops
+		 * returning busy. Name a call that never does.
+		 */
+		if (ret == -EAGAIN && (++total_retries == (1UL << 12) || total_retries == (1UL << 20))) {
+			if (sev_cfg.ghcbs_initialized)
+				__sev_put_ghcb(&state);
+			pr_err("SEV: SVSM call 0x%llx still retrying after %lu rounds rax_out=0x%llx rcx=0x%llx cpu=%d pid=%d comm=%s\n",
+			       call->rax, total_retries, call->rax_out, call->rcx,
+			       smp_processor_id(), current->pid, current->comm);
+			if (sev_cfg.ghcbs_initialized)
+				ghcb = __sev_get_ghcb(&state);
+		}
 	} while (ret == -EAGAIN);
 
 	if (sev_cfg.ghcbs_initialized)
@@ -1090,6 +1155,8 @@ static int snp_set_vmsa(void *va, void *caa, int apic_id, bool make_vmsa)
 		}
 
 		ret = svsm_perform_call_protocol(&call);
+		if (!make_vmsa && call.rax_out == SVSM_ERR_VCPU_IN_USE)
+			ret = -EBUSY;
 
 		local_irq_restore(flags);
 	} else {
@@ -1165,6 +1232,14 @@ static int force_map_va_range_in_pgd(pgd_t *pgd_base, unsigned long va_start,
 		if (!overwrite_present && !pte_none(*pte))
 			continue;
 
+		/*
+		 * VMPL0 keeps the translation paths of VMPL1's measured upper
+		 * mappings RMP-locked across Linux excursions.  An identical
+		 * store into such a frozen table is still an RMP write fault the
+		 * host cannot resolve, so only store a changed entry.
+		 */
+		if (pte_val(*pte) == (paddr | 0x167 | _ENC))
+			continue;
 		set_pte(pte, __pte(paddr | 0x167 | _ENC));
 	}
 
@@ -1187,6 +1262,23 @@ static pgd_t *svsm_vmpl1_pgd(struct mm_struct *mm)
 	return mm->pgd;
 }
 
+/*
+ * VMPL0 replaces slot 511 of a monitored VMPL1 root with its own overlay PUD
+ * (monitor image, heap, per-CPU windows).  Linux never walks that root for
+ * the monitored mm, and the overlay is not readable by VMPL2, so Linux must
+ * neither rewrite nor walk such a slot.  It still maintains the same lower
+ * tables through its own root, which the overlay references.
+ */
+static bool deko_vmpl1_slot_monitor_owned(struct mm_struct *mm,
+					  pgd_t *vmpl1_pgd, unsigned int index)
+{
+	pgd_t old = READ_ONCE(vmpl1_pgd[index]);
+	pgd_t entry = READ_ONCE(mm->pgd[index]);
+
+	return vmpl1_pgd != mm->pgd && (pgd_val(old) & _PAGE_PRESENT) &&
+	       pgd_pfn(old) != pgd_pfn(entry);
+}
+
 static int mirror_kernel_half_to_vmpl1_pgd(struct mm_struct *mm,
 					    pgd_t *vmpl1_pgd)
 {
@@ -1195,6 +1287,14 @@ static int mirror_kernel_half_to_vmpl1_pgd(struct mm_struct *mm,
 	unsigned int index;
 
 	if (vmpl1_pgd == mm->pgd)
+		return 0;
+	/*
+	 * Once VMPL0 has installed its overlay (slot 511) it also owns every
+	 * other kernel-half entry of this root and clears those VMPL1 does not
+	 * use.  Linux never runs on this root, so it must not restore them.
+	 */
+	if (restrict_upper &&
+	    deko_vmpl1_slot_monitor_owned(mm, vmpl1_pgd, PTRS_PER_PGD - 1))
 		return 0;
 
 	/*
@@ -1221,6 +1321,9 @@ static int mirror_kernel_half_to_vmpl1_pgd(struct mm_struct *mm,
 			expected = (expected | _PAGE_ACCESSED) & ~_PAGE_USER;
 
 		if (pgd_val(old) == expected)
+			continue;
+		if (restrict_upper &&
+		    deko_vmpl1_slot_monitor_owned(mm, vmpl1_pgd, index))
 			continue;
 
 		/*
@@ -1388,6 +1491,9 @@ static void make_va_decrypted_in_pgd(pgd_t *pgd_base, unsigned long va)
 		unsigned long val = pmd_val(*pmd);
 
 		val &= ~_ENC;
+		/* Frozen upper tables: never rewrite an unchanged entry. */
+		if (val == pmd_val(*pmd))
+			return;
 		set_pmd(pmd, __pmd(val));
 		pr_debug("SVSM: GHCB VA %lx (PMD Huge) marked as Decrypted to %lx.\n",
 			 va, val);
@@ -1400,6 +1506,9 @@ static void make_va_decrypted_in_pgd(pgd_t *pgd_base, unsigned long va)
 
 	unsigned long val = pte_val(*pte);
 	val &= ~_ENC;
+	/* Frozen upper tables: never rewrite an unchanged entry. */
+	if (val == pte_val(*pte))
+		return;
 	set_pte(pte, __pte(val));
 
 	pr_debug("SVSM: GHCB VA %lx (PTE 4K) marked as Decrypted to %lx.\n", va,
@@ -1437,7 +1546,9 @@ int svsm_prepare_vmpl1_current_mm(struct mm_struct *mm)
 			       map->va_start, map->va_end, map->pa_start, ret);
 			return ret;
 		}
-		if (vmpl1_pgd != mm->pgd) {
+		if (vmpl1_pgd != mm->pgd &&
+		    !deko_vmpl1_slot_monitor_owned(mm, vmpl1_pgd,
+						   pgd_index(map->va_start))) {
 			ret = force_map_va_range_in_pgd(vmpl1_pgd, map->va_start,
 						map->va_end, map->pa_start,
 						0x163, false);
@@ -1453,7 +1564,9 @@ int svsm_prepare_vmpl1_current_mm(struct mm_struct *mm)
 	ret = map_vmpl1_percpu_in_pgd(mm->pgd);
 	if (ret)
 		return ret;
-	if (vmpl1_pgd != mm->pgd) {
+	if (vmpl1_pgd != mm->pgd &&
+	    !deko_vmpl1_slot_monitor_owned(mm, vmpl1_pgd,
+					   pgd_index(SVSM_PERCPU_BASE))) {
 		ret = map_vmpl1_percpu_in_pgd(vmpl1_pgd);
 		if (ret)
 			return ret;
@@ -1463,7 +1576,8 @@ int svsm_prepare_vmpl1_current_mm(struct mm_struct *mm)
 		make_va_decrypted_in_pgd(mm->pgd, ghcb_va);
 	if (db_va)
 		make_va_decrypted_in_pgd(mm->pgd, db_va);
-	if (vmpl1_pgd != mm->pgd) {
+	if (vmpl1_pgd != mm->pgd &&
+	    !deko_vmpl1_slot_monitor_owned(mm, vmpl1_pgd, pgd_index(ghcb_va))) {
 		if (ghcb_va)
 			make_va_decrypted_in_pgd(vmpl1_pgd, ghcb_va);
 		if (db_va)
@@ -1550,15 +1664,71 @@ enum es_result svsm_map_vmpl1(void)
 	return ES_OK;
 }
 
-static void snp_cleanup_vmsa(struct sev_es_save_area *vmsa, int apic_id)
+static int snp_clear_vmsa(struct sev_es_save_area *vmsa, int apic_id)
 {
 	int err;
 
 	err = snp_set_vmsa(vmsa, NULL, apic_id, false);
+	if (err) {
+		pr_err("clear VMSA page failed (%d); page retained\n", err);
+		return err;
+	}
+
+	return 0;
+}
+
+static int snp_cleanup_vmsa(struct sev_es_save_area *vmsa, int apic_id)
+{
+	int err = snp_clear_vmsa(vmsa, apic_id);
+
 	if (err)
-		pr_err("clear VMSA page failed (%u), leaking page\n", err);
-	else
-		free_page((unsigned long)vmsa);
+		return err;
+
+	free_page((unsigned long)vmsa);
+	return 0;
+}
+
+/* The monitor reports success only after exact A has been untyped and
+ * tombstoned. A bounded wait limits liveness; elapsed time is never evidence
+ * that the AP stopped.
+ */
+/* A rejected CREATE can name a terminal tombstone from an earlier kernel.
+ * The monitor never retypes such a GPA as a VMSA, so an exact successful
+ * query proves this particular candidate remains an ordinary guest page.
+ */
+static bool snp_vmsa_is_tombstoned(struct sev_es_save_area *vmsa)
+{
+	struct svsm_call call = {};
+	int ret;
+
+	call.caa = this_cpu_read(svsm_caa);
+	call.rax = SVSM_CORE_CALL(SVSM_CORE_QUERY_DELETED_VCPU);
+	call.rcx = __pa(vmsa);
+	ret = svsm_perform_call_protocol(&call);
+
+	return !ret && call.rax_out == SVSM_SUCCESS;
+}
+
+static int snp_wait_deleted_vmsa(struct sev_es_save_area *vmsa)
+{
+	unsigned int attempt;
+
+	for (attempt = 0; attempt < SNP_VMSA_ACK_POLL_RETRIES; attempt++) {
+		struct svsm_call call = {};
+		int ret;
+
+		call.caa = this_cpu_read(svsm_caa);
+		call.rax = SVSM_CORE_CALL(SVSM_CORE_QUERY_DELETED_VCPU);
+		call.rcx = __pa(vmsa);
+		ret = svsm_perform_call_protocol(&call);
+		if (!ret && call.rax_out == SVSM_SUCCESS)
+			return 0;
+		if (ret != -EBUSY)
+			return ret ? ret : -EINVAL;
+		udelay(100);
+	}
+
+	return -ETIMEDOUT;
 }
 
 static void set_pte_enc(pte_t *kpte, int level, void *va)
@@ -2023,6 +2193,14 @@ void snp_kexec_begin(void)
 	if (!IS_ENABLED(CONFIG_KEXEC_CORE))
 		return;
 
+	/* Normal kexec can still offline APs through the CPU hotplug path.
+	 * Each AP then self-deletes its exact VMSA before we stop scheduling.
+	 * Crash kexec reaches here after APs have been stopped and must fail
+	 * closed in snp_kexec_finish() if an acknowledgment is missing.
+	 */
+	if (snp_vmpl && kexec_in_progress && !irqs_disabled())
+		smp_shutdown_nonboot_cpus(smp_processor_id());
+
 	/*
 	 * Crash kernel ends up here with interrupts disabled: can't wait for
 	 * conversions to finish.
@@ -2033,60 +2211,65 @@ void snp_kexec_begin(void)
 		pr_warn("Failed to stop shared<->private conversions\n");
 }
 
-/*
- * Shutdown all APs except the one handling kexec/kdump and clearing
- * the VMSA tag on AP's VMSA pages as they are not being used as
- * VMSA page anymore.
- */
+static void __noreturn snp_vmsa_failure(int cpu, const char *reason)
+{
+	/* An ignored termination request must not resume normal scheduling. */
+	local_irq_disable();
+	pr_emerg("SNP VMSA: CPU%d %s; terminating guest\n", cpu, reason);
+	sev_es_terminate(SEV_TERM_SET_LINUX, GHCB_TERM_VMSA_CLEANUP_FAIL);
+}
+
+/* Clear every exact AP VMSA or stop before the next kernel can reuse it. */
 static void shutdown_all_aps(void)
 {
 	struct sev_es_save_area *vmsa;
-	int apic_id, this_cpu, cpu;
+	int apic_id, this_cpu, cpu, ret;
 
 	this_cpu = get_cpu();
+	WRITE_ONCE(snp_vmsa_shutdown, true);
+	/* Pair with wake: observe pending B or make wake abort before CREATE. */
+	smp_mb();
 
-	/*
-	 * APs are already in HLT loop when enc_kexec_finish() callback
-	 * is invoked.
-	 */
+	/* There is no cross-kernel handoff for a VMSA whose DELETE failed. */
+	for_each_possible_cpu(cpu) {
+		/* A NULL pending slot exposes the prior custody publication. */
+		if (smp_load_acquire(&per_cpu(sev_pending_vmsa, cpu)) ||
+		    READ_ONCE(per_cpu(sev_failed_vmsa, cpu)) ||
+		    READ_ONCE(per_cpu(sev_retired_vmsa, cpu)))
+			snp_vmsa_failure(cpu, "has an unresolved VMSA");
+		vmsa = READ_ONCE(per_cpu(sev_vmsa, cpu));
+		if (cpu == this_cpu && vmsa)
+			snp_vmsa_failure(cpu, "is running on a guest VMSA");
+		if (!cpu_present(cpu) && vmsa)
+			snp_vmsa_failure(cpu, "has a VMSA but is not present");
+	}
+
+	/* CPU shutdown does not prove that a target VMSA is quiescent. */
 	for_each_present_cpu(cpu) {
 		vmsa = per_cpu(sev_vmsa, cpu);
 
 		/*
-		 * The BSP or offlined APs do not have guest allocated VMSA
-		 * and there is no need  to clear the VMSA tag for this page.
+		 * The BSP or a CPU never started with a guest VMSA has no
+		 * guest-allocated VMSA page to clear.
 		 */
 		if (!vmsa)
 			continue;
 
-		/*
-		 * Cannot clear the VMSA tag for the currently running vCPU.
-		 */
-		if (this_cpu == cpu) {
-			unsigned long pa;
-			struct page *p;
-
-			pa = __pa(vmsa);
-			/*
-			 * Mark the VMSA page of the running vCPU as offline
-			 * so that is excluded and not touched by makedumpfile
-			 * while generating vmcore during kdump.
-			 */
-			p = pfn_to_online_page(pa >> PAGE_SHIFT);
-			if (p)
-				__SetPageOffline(p);
-			continue;
-		}
-
 		apic_id = cpuid_to_apicid[cpu];
 
-		/*
-		 * Issue AP destroy to ensure AP gets kicked out of guest mode
-		 * to allow using RMPADJUST to remove the VMSA tag on it's
-		 * VMSA page.
-		 */
-		vmgexit_ap_control(SVM_VMGEXIT_AP_DESTROY, vmsa, apic_id);
-		snp_cleanup_vmsa(vmsa, apic_id);
+		if (snp_vmpl) {
+			ret = snp_wait_deleted_vmsa(vmsa);
+			if (ret)
+				snp_vmsa_failure(cpu, "terminal VMSA acknowledgment missing");
+		} else {
+			ret = vmgexit_ap_control(SVM_VMGEXIT_AP_DESTROY, vmsa, apic_id);
+			if (ret)
+				snp_vmsa_failure(cpu, "AP_DESTROY failed");
+			ret = snp_clear_vmsa(vmsa, apic_id);
+			if (ret)
+				snp_vmsa_failure(cpu, "VMSA DELETE failed");
+		}
+		/* Retain the exact GPA for the new kernel's monitor tombstone. */
 	}
 
 	put_cpu();
@@ -2242,6 +2425,7 @@ static int wakeup_cpu_via_vmgexit(u32 apic_id, unsigned long start_ip,
 {
 	struct sev_es_save_area *cur_vmsa, *vmsa;
 	struct svsm_ca *caa;
+	unsigned int tombstone_retries = 0;
 	u8 sipi_vector;
 	int ret;
 	u64 cr4;
@@ -2261,10 +2445,30 @@ static int wakeup_cpu_via_vmgexit(u32 apic_id, unsigned long start_ip,
 	if (WARN_ONCE(start_ip != real_mode_header->trampoline_start,
 		      "Unsupported SNP start_ip: %lx\n", start_ip))
 		return -EINVAL;
+	if (READ_ONCE(snp_vmsa_shutdown))
+		snp_vmsa_failure(cpu, "wake attempted after kexec shutdown");
+
+	/* A failed old-VMSA DELETE needs a B-specific stop witness first. */
+	if (per_cpu(sev_retired_vmsa, cpu))
+		return -EBUSY;
+
+	/* An ambiguous CREATE/AP_CREATE result cannot justify freeing B. */
+	if (per_cpu(sev_failed_vmsa, cpu))
+		return -EBUSY;
+	if (READ_ONCE(per_cpu(sev_pending_vmsa, cpu)))
+		return -EBUSY;
 
 	/* Override start_ip with known protected guest start IP */
 	start_ip = real_mode_header->sev_es_trampoline_start;
 	cur_vmsa = per_cpu(sev_vmsa, cpu);
+	if (cur_vmsa && snp_vmpl) {
+		/* CPU_DEAD precedes the AP's terminal SVSM call. Wait for the
+		 * monitor's post-RMP acknowledgment before publishing B.
+		 */
+		ret = snp_wait_deleted_vmsa(cur_vmsa);
+		if (ret)
+			return ret;
+	}
 
 	/*
 	 * A new VMSA is created each time because there is no guarantee that
@@ -2273,9 +2477,15 @@ static int wakeup_cpu_via_vmgexit(u32 apic_id, unsigned long start_ip,
 	 * #VMEXIT of that vCPU would wipe out all of the settings being done
 	 * here.
 	 */
+retry_alloc:
 	vmsa = (struct sev_es_save_area *)snp_alloc_vmsa_page(cpu);
 	if (!vmsa)
 		return -ENOMEM;
+	snp_set_pending_vmsa(cpu, vmsa);
+	/* Pair with shutdown: the scan sees B or this CPU sees the freeze. */
+	smp_mb();
+	if (READ_ONCE(snp_vmsa_shutdown))
+		snp_vmsa_failure(cpu, "wake raced with kexec shutdown");
 
 	/* If an SVSM is present, the SVSM per-CPU CAA will be !NULL */
 	caa = per_cpu(svsm_caa, cpu);
@@ -2342,25 +2552,54 @@ static int wakeup_cpu_via_vmgexit(u32 apic_id, unsigned long start_ip,
 	/* Switch the page over to a VMSA page now that it is initialized */
 	ret = snp_set_vmsa(vmsa, caa, apic_id, true);
 	if (ret) {
-		pr_err("set VMSA page failed (%u)\n", ret);
-		free_page((unsigned long)vmsa);
-
+		if (snp_vmpl && ret == -EPERM &&
+		    tombstone_retries < SNP_VMSA_TOMBSTONE_RETRIES &&
+		    snp_vmsa_is_tombstoned(vmsa)) {
+			tombstone_retries++;
+			/* Keep the ordinary page allocated so the allocator cannot
+			 * return this tombstoned GPA on the next retry. Its exact
+			 * address needs no VMSA custody because VMPL0 never typed it.
+			 * A later kernel may reuse it as ordinary memory.
+			 */
+			snp_set_pending_vmsa(cpu, NULL);
+			goto retry_alloc;
+		}
+		pr_err("set VMSA page failed (%d); page retained\n", ret);
+		WRITE_ONCE(per_cpu(sev_failed_vmsa, cpu), vmsa);
+		snp_set_pending_vmsa(cpu, NULL);
 		return -EINVAL;
 	}
 
 	/* Issue VMGEXIT AP Creation NAE event */
 	ret = vmgexit_ap_control(SVM_VMGEXIT_AP_CREATE, vmsa, apic_id);
 	if (ret) {
-		snp_cleanup_vmsa(vmsa, apic_id);
-		vmsa = NULL;
+		/*
+		 * The inspected KVM validation-error path leaves B uninstalled
+		 * and queues a target reset; A can remain selected until then.
+		 * A malformed GHCB reply does not establish the host's selection.
+		 * Keep A registered and B until a B-specific stop protocol exists.
+		 */
+		WRITE_ONCE(per_cpu(sev_failed_vmsa, cpu), vmsa);
+		snp_set_pending_vmsa(cpu, NULL);
+		return ret;
 	}
 
-	/* Free up any previous VMSA page */
-	if (cur_vmsa)
-		snp_cleanup_vmsa(cur_vmsa, apic_id);
+	/* The AP has already self-deleted A before B was created. Retain A's
+	 * page so this kernel's allocator cannot hand its tombstoned GPA back
+	 * as a later VMSA. The monitor retains terminal deletions per CPU.
+	 */
+	if (cur_vmsa) {
+		if (!snp_vmpl && snp_cleanup_vmsa(cur_vmsa, apic_id)) {
+			WRITE_ONCE(per_cpu(sev_retired_vmsa, cpu), cur_vmsa);
+			WRITE_ONCE(per_cpu(sev_vmsa, cpu), vmsa);
+			snp_set_pending_vmsa(cpu, NULL);
+			snp_vmsa_failure(cpu, "old VMSA DELETE failed after AP_CREATE");
+		}
+	}
 
 	/* Record the current VMSA page */
-	per_cpu(sev_vmsa, cpu) = vmsa;
+	WRITE_ONCE(per_cpu(sev_vmsa, cpu), vmsa);
+	snp_set_pending_vmsa(cpu, NULL);
 
 	return ret;
 }
@@ -2699,6 +2938,20 @@ static void sev_es_play_dead(void)
 	play_dead_common();
 
 	/* IRQs now disabled */
+	if (snp_vmpl && this_cpu_read(sev_vmsa)) {
+		struct svsm_call call = {};
+
+		call.caa = this_cpu_read(svsm_caa);
+		call.rax = SVSM_CORE_CALL(SVSM_CORE_DELETE_VCPU);
+		call.rcx = __pa(this_cpu_read(sev_vmsa));
+		call.r9 = SVSM_TERMINAL_DELETE_MARKER;
+		/* A successful self-DELETE never reaches __sev_put_ghcb(). Use the
+		 * MSR protocol so no GHCB ownership state survives AP restart.
+		 */
+		__pi_svsm_perform_msr_protocol(&call);
+		snp_vmsa_failure(raw_smp_processor_id(),
+				 "terminal self-DELETE returned");
+	}
 
 	sev_es_ap_hlt_loop();
 

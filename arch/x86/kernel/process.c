@@ -209,6 +209,7 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 		p->thread.deko_reset_started_ns = 0;
 		p->thread.deko_warm_reset_count = current->thread.deko_warm_reset_count;
 		p->thread.deko_aspace_pending_op = 0;
+		p->thread.deko_svc_mm = NULL;
 	} else {
 		p->thread.user_rsp = 0;
 		p->thread.kernel_vmpl1_rsp = 0;
@@ -222,6 +223,7 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 		p->thread.deko_reset_started_ns = 0;
 		p->thread.deko_warm_reset_count = 0;
 		p->thread.deko_aspace_pending_op = 0;
+		p->thread.deko_svc_mm = NULL;
 	}
 #endif
 	memset(p->thread.ptrace_bps, 0, sizeof(p->thread.ptrace_bps));

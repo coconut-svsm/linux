@@ -35,6 +35,9 @@
 #include <linux/pidfs.h>
 #include <linux/nstree.h>
 
+#ifdef CONFIG_AMD_MEM_ENCRYPT
+#include <asm/sev.h>
+#endif
 #include "pnode.h"
 #include "internal.h"
 
@@ -4047,8 +4050,17 @@ static void dec_mnt_namespaces(struct ucounts *ucounts)
 
 static void free_mnt_ns(struct mnt_namespace *ns)
 {
-	if (!is_anon_ns(ns))
+	if (!is_anon_ns(ns)) {
+#ifdef CONFIG_AMD_MEM_ENCRYPT
+		/*
+		 * Deko binds a mount namespace to a policy domain by its inode
+		 * number, which a later namespace can reuse. Drop the binding
+		 * before the number is released.
+		 */
+		deko_domain_unbind(ns->ns.inum, 0);
+#endif
 		ns_common_free(ns);
+	}
 	dec_mnt_namespaces(ns->ucounts);
 	mnt_ns_tree_remove(ns);
 }
