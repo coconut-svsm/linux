@@ -496,10 +496,10 @@ static int deko_refresh_launch_app_context(struct svsm_call *call,
 	return 0;
 }
 
-static int deko_svsm_call_locked(struct svsm_call *call,
-				 int (*prepare)(struct svsm_call *,
-						struct svsm_ca *, void *),
-				 void *arg)
+static int deko_svsm_call_once(struct svsm_call *call,
+			       int (*prepare)(struct svsm_call *,
+					      struct svsm_ca *, void *),
+			       void *arg)
 {
 	struct svsm_ca *caa;
 	unsigned long flags;
@@ -534,6 +534,29 @@ out_migrate:
 	migrate_enable();
 
 	return ret;
+}
+
+/*
+ * A monitor Busy on a Deko service call is retried here, with interrupts
+ * restored and a backoff, instead of inside the SVSM call loop: the
+ * contention may clear only after another task on this vCPU runs. Launch
+ * keeps returning -EAGAIN to the proxy loop, which reschedules itself.
+ */
+static int deko_svsm_call_locked(struct svsm_call *call,
+				 int (*prepare)(struct svsm_call *,
+						struct svsm_ca *, void *),
+				 void *arg)
+{
+	unsigned long attempt = 0;
+	int ret;
+
+	for (;;) {
+		ret = deko_svsm_call_once(call, prepare, arg);
+		if (!svsm_deko_call_busy(ret, call) ||
+		    call->rax == SVSM_EXTEND_CALL(SVSM_EXTEND_LAUNCH_APP))
+			return ret;
+		svsm_deko_busy_backoff(call, ++attempt);
+	}
 }
 
 static int deko_prepare_exec_range_ready_call(struct svsm_call *call,
@@ -2790,9 +2813,10 @@ static void deko_fill_vmpl1_syscall_pt_regs(struct pt_regs *regs,
 	regs->ss = __USER_DS;
 }
 
-static int deko_queue_proxy_loop_for_task(struct task_struct *task,
-					  const char *reason,
-					  u32 launch_type)
+static int deko_queue_proxy_loop_for_task_alias(
+	struct task_struct *task, const char *reason, u32 launch_type,
+	unsigned long alias_addr, struct deko_alias_backing *alias_backing,
+	struct mm_struct *svc_mm)
 {
 	struct deko_task_work *dw;
 	int ret;
@@ -2806,6 +2830,9 @@ static int deko_queue_proxy_loop_for_task(struct task_struct *task,
 
 	init_task_work(&dw->work, deko_proxy_loop);
 	dw->launch_type = launch_type;
+	dw->alias_addr = alias_addr;
+	dw->alias_backing = alias_backing;
+	dw->svc_mm = svc_mm;
 	ret = task_work_add(task, &dw->work, TWA_RESUME);
 	if (ret) {
 		kfree(dw);
@@ -2818,6 +2845,14 @@ static int deko_queue_proxy_loop_for_task(struct task_struct *task,
 		launch_type);
 
 	return 0;
+}
+
+static int deko_queue_proxy_loop_for_task(struct task_struct *task,
+					  const char *reason,
+					  u32 launch_type)
+{
+	return deko_queue_proxy_loop_for_task_alias(task, reason, launch_type,
+						    0, NULL, NULL);
 }
 
 static int deko_pin_current_proxy_task(void)
@@ -2900,6 +2935,9 @@ int deko_prepare_clone_child_before_wake(struct task_struct *child)
 {
 	unsigned long token_low = 0;
 	unsigned long token_high = 0;
+	unsigned long alias_addr = 0;
+	struct deko_alias_backing *alias_backing = NULL;
+	struct mm_struct *svc_mm = NULL;
 	u64 mnt_ns_id = 0;
 	enum es_result res;
 	int ret;
@@ -2968,13 +3006,34 @@ int deko_prepare_clone_child_before_wake(struct task_struct *child)
 		child->pid, child->tgid, current->pid, current->tgid,
 		(unsigned long long)mnt_ns_id);
 
-	res = svsm_deko_new_app_req(child, mnt_ns_id, child->comm,
-				    DEKO_REPORT_APP_FORK_CREATE,
-				    &token_low, &token_high, DEKO_DOCKER_APPS);
+	/*
+	 * Build the child's transport alias here, in the creator's clone
+	 * window: VMPL0 keeps the shared translation tree open while Linux
+	 * serves the clone and locks it again before the creator re-enters
+	 * VMPL1.  The child's proxy runs only after that, when Linux may no
+	 * longer write this address space's paging structures, so it adopts
+	 * this alias instead of mapping one.  The registration below lets VMPL0
+	 * retain the alias for the address space before that relock.
+	 */
+	ret = deko_alloc_hidden_user_alias(current->mm, &alias_addr,
+					   DEKO_DEFAULT_SHARED_BUF_SIZE,
+					   &alias_backing, &svc_mm);
+	if (ret < 0) {
+		pr_warn("failed to build deko clone child alias pid=%d parent pid=%d ret=%d\n",
+			child->pid, current->pid, ret);
+		child->is_monitored = false;
+		return ret;
+	}
+
+	res = svsm_deko_new_thread_req(child, mnt_ns_id, alias_addr,
+				       &token_low, &token_high);
 	if (res != ES_OK) {
 		pr_warn("failed to register deko clone child pid=%d tgid=%d parent pid=%d tgid=%d res=%d\n",
 			child->pid, child->tgid, current->pid, current->tgid,
 			res);
+		deko_free_hidden_user_alias(alias_addr,
+					    DEKO_DEFAULT_SHARED_BUF_SIZE,
+					    alias_backing, svc_mm);
 		child->is_monitored = false;
 		return -EIO;
 	}
@@ -2992,15 +3051,76 @@ int deko_prepare_clone_child_before_wake(struct task_struct *child)
 	child->thread.deko_warm_reset_count = 0;
 	child->thread.deko_aspace_pending_op = 0;
 
-	ret = deko_queue_proxy_loop_for_task(
-		child, "clone", DEKO_LAUNCH_TYPE_THREAD);
-	pr_debug("Deko queued same-mm clone proxy loop child_pid=%d child_tgid=%d token_low=0x%lx token_high=0x%lx kernel_vmpl1_rsp=0x%lx ret=%d\n",
+	ret = deko_queue_proxy_loop_for_task_alias(
+		child, "clone", DEKO_LAUNCH_TYPE_THREAD, alias_addr,
+		alias_backing, svc_mm);
+	pr_debug("Deko queued same-mm clone proxy loop child_pid=%d child_tgid=%d token_low=0x%lx token_high=0x%lx kernel_vmpl1_rsp=0x%lx alias=0x%lx ret=%d\n",
 		child->pid, child->tgid, token_low, token_high,
-		child->thread.kernel_vmpl1_rsp, ret);
-	if (ret < 0)
+		child->thread.kernel_vmpl1_rsp, alias_addr, ret);
+	if (ret < 0) {
+		/*
+		 * VMPL0 already retains the alias range for this address space;
+		 * keep the mapping (it goes with the mm) and drop only our
+		 * references.
+		 */
+		deko_free_hidden_user_alias(0, 0, alias_backing, svc_mm);
 		child->is_monitored = false;
+	}
 
 	return ret;
+}
+
+/*
+ * A thread's transport alias is a VMA of the shared protected mm. Its exit
+ * report lets VMPL0 remove the thread; from then on a sibling's next kick may
+ * freeze the shared translation tree again, and unmapping the alias after the
+ * report would write frozen page tables, an RMP fault that the host cannot
+ * resolve. The proxy records its alias here, and a normal exit unmaps it in
+ * the exit call's own window, before the report, while the tree is open and
+ * owned by this thread. The shmem backing keeps the frames referenced until
+ * the proxy tears down, after VMPL0 has restored them.
+ */
+struct deko_exit_alias {
+	unsigned long addr;
+	unsigned long len;
+	bool unmapped;
+};
+
+static DEFINE_XARRAY(deko_exit_aliases);
+
+static void deko_exit_alias_record(unsigned long addr, unsigned long len)
+{
+	struct deko_exit_alias *a;
+
+	if (!addr || !len)
+		return;
+	a = kzalloc(sizeof(*a), GFP_KERNEL);
+	if (!a)
+		return; /* The late unmap below stays the fallback. */
+	a->addr = addr;
+	a->len = len;
+	if (xa_err(xa_store(&deko_exit_aliases, current->pid, a, GFP_KERNEL)))
+		kfree(a);
+}
+
+static void deko_exit_alias_unmap_early(void)
+{
+	struct deko_exit_alias *a = xa_load(&deko_exit_aliases, current->pid);
+
+	if (!a || a->unmapped || !current->mm)
+		return;
+	if (!vm_munmap(a->addr, a->len))
+		a->unmapped = true;
+}
+
+/* Forget this proxy's alias record; true when its VMA is already unmapped. */
+static bool deko_exit_alias_forget(void)
+{
+	struct deko_exit_alias *a = xa_erase(&deko_exit_aliases, current->pid);
+	bool unmapped = a && a->unmapped;
+
+	kfree(a);
+	return unmapped;
 }
 
 static int exit_lifecycle_handler(struct mm_struct *mm, unsigned long ax)
@@ -3474,6 +3594,8 @@ static int deko_app_handle_system_calls(
 			}
 			spin_unlock_irq(&current->sighand->siglock);
 		}
+		/* After the clear-tid wake, which reads the alias records. */
+		deko_exit_alias_unmap_early();
 		ret = exit_lifecycle_handler(current->mm, syscall_body->di);
 		if (ret < 0)
 			return ret;
@@ -6447,6 +6569,11 @@ void deko_proxy_loop(struct callback_head *work)
 		pr_debug("Skipping Deko proxy loop for exiting task pid=%d tgid=%d comm=%s mm=%px fatal_signal=%d\n",
 			current->pid, current->tgid, current->comm, current->mm,
 			fatal_signal_pending(current));
+		/*
+		 * An adopted alias stays mapped (the tree may be frozen); it goes
+		 * with the mm.  Drop only the references the creator handed over.
+		 */
+		deko_free_hidden_user_alias(0, 0, dw->alias_backing, dw->svc_mm);
 		kfree(dw);
 		return;
 	}
@@ -6472,9 +6599,24 @@ void deko_proxy_loop(struct callback_head *work)
 		raw_smp_processor_id(), current->is_monitored,
 		dw->launch_type);
 
-	errno = deko_alloc_hidden_user_alias(current->mm, &alias_addr,
-					     DEKO_DEFAULT_SHARED_BUF_SIZE,
-					     &alias_backing, &svc_mm);
+	if (dw->alias_addr) {
+		/*
+		 * A thread child: its creator built and registered this alias in
+		 * its clone window.  Mapping a new one here would write the shared
+		 * paging structures while VMPL0 holds them frozen.
+		 */
+		alias_addr = dw->alias_addr;
+		alias_backing = dw->alias_backing;
+		svc_mm = dw->svc_mm;
+		dw->alias_addr = 0;
+		dw->alias_backing = NULL;
+		dw->svc_mm = NULL;
+		errno = 0;
+	} else {
+		errno = deko_alloc_hidden_user_alias(current->mm, &alias_addr,
+						     DEKO_DEFAULT_SHARED_BUF_SIZE,
+						     &alias_backing, &svc_mm);
+	}
 	if (!errno)
 		WRITE_ONCE(current->thread.deko_svc_mm, svc_mm);
 	if (errno < 0) {
@@ -6518,6 +6660,7 @@ void deko_proxy_loop(struct callback_head *work)
 
 	buf->alias_buf = (void *)alias_addr;
 	buf->alias_len = DEKO_DEFAULT_SHARED_BUF_SIZE;
+	deko_exit_alias_record(alias_addr, DEKO_DEFAULT_SHARED_BUF_SIZE);
 	pr_debug("Deko proxy loop shared buffer pid=%d tgid=%d buf=%px payload=%px alias=%px alias_len=0x%lx ring_enabled=%d ring_poll=%d launch_identity=0x%llx\n",
 		current->pid, current->tgid, buf, buf->buf, buf->alias_buf,
 		(unsigned long)buf->alias_len,
@@ -6706,10 +6849,21 @@ err_alias:
 	}
 
 	WRITE_ONCE(current->thread.deko_svc_mm, NULL);
+	if (deko_exit_alias_forget())
+		alias_addr = 0; /* Unmapped in the exit window. */
+	else if (!normal_exit && (current->signal->flags & SIGNAL_GROUP_EXIT))
+		/*
+		 * A sibling killed by a group exit: a sibling still in a
+		 * launch may have frozen the tree again after the report, so
+		 * do not write the page tables here. exit_mmap() removes the
+		 * VMA once the last member's report has opened the tree.
+		 */
+		alias_addr = 0;
 	deko_free_hidden_user_alias(alias_addr, DEKO_DEFAULT_SHARED_BUF_SIZE,
 				    alias_backing, svc_mm);
 
 err_pin:
+	deko_free_hidden_user_alias(0, 0, dw->alias_backing, dw->svc_mm);
 	kfree(dw);
 
 	/*

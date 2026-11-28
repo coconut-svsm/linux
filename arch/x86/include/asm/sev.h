@@ -190,6 +190,13 @@ struct deko_new_app_req {
 	__u64 exec_span_size;
 	__u32 exec_span_pml4_index;
 	__u32 reserved;
+	/*
+	 * Thread registration (FORK_CREATE of a same-mm child): the child's
+	 * VMPL1/VMPL2 transport alias, built by the creator inside its clone
+	 * window while VMPL0 keeps the shared translation tree open.  Zero for
+	 * every other report.
+	 */
+	__u64 transport_alias;
 } __attribute__((aligned(8)));
 
 #define DEKO_NEW_APP_REQ_SIZE_V3 \
@@ -409,6 +416,11 @@ extern enum es_result svsm_deko_new_app_req(struct task_struct *tas, u64 ns_id,
 					    unsigned long *token_low,
 					    unsigned long *token_high,
 					    enum deko_new_app_type ty);
+extern enum es_result svsm_deko_new_thread_req(struct task_struct *child,
+					       u64 ns_id,
+					       unsigned long transport_alias,
+					       unsigned long *token_low,
+					       unsigned long *token_high);
 extern int deko_prefault_private_exec_vmas(struct mm_struct *mm,
 					   const char *reason);
 extern int deko_unlift_exec_user_range(struct mm_struct *mm,
@@ -795,14 +807,25 @@ struct svsm_call {
 	u64 r9_out;
 };
 
+struct deko_alias_backing;
+
 struct deko_task_work {
 	struct callback_head work;
 	u32 launch_type;
+	/*
+	 * A thread child adopts the transport alias its creator built in the
+	 * clone window (the shared tree is frozen by the time the child runs).
+	 */
+	unsigned long alias_addr;
+	struct deko_alias_backing *alias_backing;
+	struct mm_struct *svc_mm;
 };
 
 extern struct svsm_ca *svsm_get_caa(void);
 extern u64 svsm_get_caa_pa(void);
 extern int svsm_perform_call_protocol(struct svsm_call *call);
+bool svsm_deko_call_busy(int ret, const struct svsm_call *call);
+void svsm_deko_busy_backoff(const struct svsm_call *call, unsigned long attempt);
 extern int svsm_perform_msr_protocol(struct svsm_call *call);
 extern void deko_proxy_loop(struct callback_head *work);
 extern phys_addr_t get_anything_pa(void *vaddr);
