@@ -830,7 +830,8 @@ extern struct svsm_ca *svsm_get_caa(void);
 extern u64 svsm_get_caa_pa(void);
 extern int svsm_perform_call_protocol(struct svsm_call *call);
 bool svsm_deko_call_busy(int ret, const struct svsm_call *call);
-void svsm_deko_busy_backoff(const struct svsm_call *call, unsigned long attempt);
+int svsm_deko_busy_backoff(const struct svsm_call *call, unsigned long attempt,
+			   u64 started_ns);
 extern int svsm_perform_msr_protocol(struct svsm_call *call);
 extern void deko_proxy_loop(struct callback_head *work);
 extern phys_addr_t get_anything_pa(void *vaddr);

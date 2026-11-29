@@ -648,6 +648,7 @@ static int deko_svsm_call_locked(struct svsm_call *call,
 				 void *arg)
 {
 	unsigned long attempt = 0;
+	u64 started_ns = ktime_get_mono_fast_ns();
 	int ret;
 
 	for (;;) {
@@ -655,7 +656,9 @@ static int deko_svsm_call_locked(struct svsm_call *call,
 		if (!svsm_deko_call_busy(ret, call) ||
 		    call->rax == SVSM_EXTEND_CALL(SVSM_EXTEND_LAUNCH_APP))
 			return ret;
-		svsm_deko_busy_backoff(call, ++attempt);
+		ret = svsm_deko_busy_backoff(call, ++attempt, started_ns);
+		if (ret)
+			return ret;
 	}
 }
 
@@ -7125,6 +7128,8 @@ void deko_proxy_loop(struct callback_head *work)
 	struct svsm_call call = { 0 };
 	struct pt_regs *regs = task_pt_regs(current);
 	unsigned long long iteration = 0;
+	u64 busy_started_ns = 0;
+	unsigned long busy_attempts = 0;
 	u64 launch_identity = ((u64)(u32)current->tgid << 32) |
 			      (u32)current->pid;
 	struct deko_shared_buf *buf = NULL;
@@ -7281,7 +7286,12 @@ void deko_proxy_loop(struct callback_head *work)
 			migrate_enable();
 			iteration_cpu_pinned = false;
 
-			cond_resched();
+			if (!busy_started_ns)
+				busy_started_ns = ktime_get_mono_fast_ns();
+			errno = svsm_deko_busy_backoff(&call, ++busy_attempts,
+						       busy_started_ns);
+			if (errno)
+				goto err_loop;
 			continue;
 		}
 		if (unlikely(errno < 0)) {
@@ -7306,7 +7316,12 @@ void deko_proxy_loop(struct callback_head *work)
 		if (errno == -EAGAIN) {
 			migrate_enable();
 			iteration_cpu_pinned = false;
-			cond_resched();
+			if (!busy_started_ns)
+				busy_started_ns = ktime_get_mono_fast_ns();
+			errno = svsm_deko_busy_backoff(&call, ++busy_attempts,
+						       busy_started_ns);
+			if (errno)
+				goto err_loop;
 			continue;
 		}
 		if (unlikely(errno < 0)) {
@@ -7320,6 +7335,8 @@ void deko_proxy_loop(struct callback_head *work)
 			goto err_loop;
 		}
 
+		busy_started_ns = 0;
+		busy_attempts = 0;
 		errno = deko_finalize_launch_round(
 			&call, &migration, &checkpoint, adopting, launch_cpu);
 		migrate_enable();
