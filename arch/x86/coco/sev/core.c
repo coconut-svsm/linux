@@ -118,12 +118,30 @@ bool svsm_deko_call_busy(int ret, const struct svsm_call *call)
 /* Back off between caller-level retries of a Busy Deko service call. */
 void svsm_deko_busy_backoff(const struct svsm_call *call, unsigned long attempt)
 {
-	if (preemptible())
-		cond_resched();
-	if (attempt < 16)
+	unsigned long us = attempt < 1000 ? attempt : 1000;
+
+	/*
+	 * Every caller runs in sleepable process context with interrupts
+	 * restored and no spinlock held: the proxy loop, the do_exit() and
+	 * exit-syscall reports, the memory and exec-range notifications (under
+	 * mmap_lock or mutexes only) and the clone hook. preemptible() cannot
+	 * say so here: this kernel is PREEMPT_VOLUNTARY without preempt
+	 * counting, so preemptible() is always 0 and the previous backoff never
+	 * scheduled. The monitor's Busy usually waits for another task of the
+	 * same address space, and proxies are pinned to their creator's vCPU,
+	 * so that task may need this vCPU: yield, then sleep. Interrupt context
+	 * or disabled interrupts (not expected) fall back to a bounded spin.
+	 */
+	if (!in_interrupt() && !irqs_disabled()) {
+		if (attempt < 16)
+			cond_resched();
+		else
+			usleep_range(us, 2 * us);
+	} else if (attempt < 16) {
 		cpu_relax();
-	else
-		udelay(attempt < 1000 ? attempt : 1000);
+	} else {
+		udelay(us);
+	}
 	if (attempt == (1UL << 10) || attempt == (1UL << 16))
 		pr_err("SEV: Deko SVSM call 0x%llx still busy after %lu caller retries cpu=%d pid=%d comm=%s irqs_disabled=%d\n",
 		       call->rax, attempt, raw_smp_processor_id(), current->pid,
