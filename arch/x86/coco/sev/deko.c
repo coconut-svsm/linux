@@ -2132,7 +2132,9 @@ static void deko_free_hidden_user_alias(unsigned long alias_addr,
 /*
  * Exactly the calls for which VMPL0 opens the protected mm's frozen tree
  * (memory/process lifecycle and MM control); every other forwarded call runs
- * on the service mm.
+ * on the service mm. arch_prctl is not among them: VMPL1 forwards only
+ * ARCH_SET/GET_FS/GS and ARCH_DEKO_ASPACE_OP with staged alias pointers,
+ * none of which changes a mapping, so the tree stays frozen across it.
  */
 static bool deko_syscall_needs_real_mm(unsigned long nr)
 {
@@ -2150,7 +2152,6 @@ static bool deko_syscall_needs_real_mm(unsigned long nr)
 	case __NR_exit_group:
 	case __NR_madvise:
 	case __NR_prctl:
-	case __NR_arch_prctl:
 		return true;
 	default:
 		return false;
