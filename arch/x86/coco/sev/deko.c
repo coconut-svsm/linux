@@ -3308,7 +3308,9 @@ EXPORT_SYMBOL_GPL(deko_task_exit);
  * reach the proxy as futex(2) calls whose command bits are invalid for a
  * real futex, so a kernel without this proxy returns -ENOSYS.
  *
- *   BLOCK: di = ticket, dx = timeout kind, r10 = seconds, r8 = nanoseconds
+ *   BLOCK: di = ticket, dx = timeout kind, r10 = seconds, r8 = nanoseconds,
+ *          r9 = alias pointer for the remaining time of an interrupted
+ *          relative wait (0: none; the engine's nanosleep/clock_nanosleep)
  *   WAKE:  di = alias pointer to struct deko_futex_wake[dx], dx = count
  *
  * Linux decides only when a blocked proxy returns (availability). A ticket
@@ -3344,12 +3346,51 @@ static bool deko_is_futex_proxy_op(unsigned long nr, u64 op)
 	       (op == DEKO_FUTEX_PROXY_BLOCK || op == DEKO_FUTEX_PROXY_WAKE);
 }
 
-static long deko_futex_proxy_block(u64 ticket, u64 kind, u64 sec, u64 nsec)
+/* Bound on pending-flag rounds that turned out to carry no signal. */
+#define DEKO_FUTEX_SPURIOUS_MAX 64
+
+/*
+ * A BLOCK ends early (-EINTR) only for a real signal of this task: a fatal
+ * one, or a handled one the proxy holds for the engine (held earlier, or
+ * dequeued now with get_signal(), which also runs task work and stops and
+ * discards ignored signals). TIF_SIGPENDING/TIF_NOTIFY_SIGNAL alone is not
+ * enough. The engine still returns -EINTR to the thread only when it has a
+ * deliverable signal queued for it; any other early return is a spurious
+ * wakeup. Called in TASK_RUNNING (get_signal() may sleep).
+ */
+static bool deko_futex_block_signalled(void)
+{
+	if (fatal_signal_pending(current) || deko_signal_held(current->pid))
+		return true;
+	deko_dequeue_signal_for_engine();
+	return fatal_signal_pending(current) || deko_signal_held(current->pid);
+}
+
+/* Remaining time of an interrupted relative BLOCK, as a struct timespec. */
+static void deko_futex_block_write_remainder(u64 rem_uaddr, ktime_t expires)
+{
+	struct __kernel_timespec ts;
+	ktime_t left = ktime_sub(expires, ktime_get());
+	struct timespec64 t;
+
+	if (ktime_compare(left, 0) < 0)
+		left = 0;
+	t = ktime_to_timespec64(left);
+	ts.tv_sec = t.tv_sec;
+	ts.tv_nsec = t.tv_nsec;
+	if (copy_to_user((void __user *)(unsigned long)rem_uaddr, &ts, sizeof(ts)))
+		pr_warn_ratelimited("Deko: futex block pid=%d: remainder write failed\n",
+				    current->pid);
+}
+
+static long deko_futex_proxy_block(u64 ticket, u64 kind, u64 sec, u64 nsec,
+				   u64 rem_uaddr)
 {
 	struct deko_futex_slot *slot, *fresh;
 	enum hrtimer_mode mode = HRTIMER_MODE_ABS;
 	clockid_t clock = CLOCK_MONOTONIC;
 	ktime_t expires = 0;
+	unsigned int spurious = 0;
 	bool woken;
 	long ret = 0;
 
@@ -3408,8 +3449,23 @@ static long deko_futex_proxy_block(u64 ticket, u64 kind, u64 sec, u64 nsec)
 		if (READ_ONCE(slot->woken))
 			break;
 		if (signal_pending(current)) {
-			ret = -EINTR;
-			break;
+			__set_current_state(TASK_RUNNING);
+			if (deko_futex_block_signalled()) {
+				ret = -EINTR;
+				break;
+			}
+			/*
+			 * No signal for this task (task work, a freezer or
+			 * job-control stop, an ignored signal): get_signal()
+			 * consumed the flag; keep waiting (the deadline is
+			 * absolute).
+			 */
+			if (++spurious > DEKO_FUTEX_SPURIOUS_MAX) {
+				pr_warn_ratelimited("Deko: futex block pid=%d: pending flag without a signal\n",
+						    current->pid);
+				break; /* early return: the engine decides */
+			}
+			continue;
 		}
 		if (kind == DEKO_FUTEX_TIMEOUT_NONE) {
 			schedule();
@@ -3430,6 +3486,9 @@ static long deko_futex_proxy_block(u64 ticket, u64 kind, u64 sec, u64 nsec)
 	xa_erase(&deko_futex_slots, current->pid);
 	spin_unlock(&deko_futex_lock);
 	kfree(slot);
+	if (!woken && ret == -EINTR && rem_uaddr &&
+	    kind == DEKO_FUTEX_TIMEOUT_REL_MONO)
+		deko_futex_block_write_remainder(rem_uaddr, expires);
 	return woken ? 0 : ret;
 }
 
@@ -3516,7 +3575,8 @@ static long deko_futex_proxy(struct deko_syscall_body *syscall_body)
 	if (syscall_body->si == DEKO_FUTEX_PROXY_BLOCK)
 		return deko_futex_proxy_block(syscall_body->di, syscall_body->dx,
 					      syscall_body->r10,
-					      syscall_body->r8);
+					      syscall_body->r8,
+					      syscall_body->r9);
 	return deko_futex_proxy_wake(syscall_body->di, syscall_body->dx);
 }
 
