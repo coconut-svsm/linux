@@ -226,10 +226,15 @@ static inline bool deko_range_overlaps_exec_span(unsigned long span_base,
 struct deko_launch_app_req {
 	struct pt_regs regs;
 	u32 launch_type;
-	u32 _reserved;
+	/* A signal dequeued for this thread (0: none): public siginfo fields. */
+	u32 sig_signo;
 	u64 fs_base;
 	u64 user_gs_base;
 	u64 kernel_gs_base;
+	u32 sig_code;
+	u32 sig_pid;
+	u32 sig_uid;
+	u32 sig_reserved;
 } __attribute__((aligned(8)));
 
 struct deko_protocol_negotiate_req {

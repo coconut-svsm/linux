@@ -25,6 +25,93 @@
 /* Deko engine-emulated futex pseudo-operations (see deko_futex_proxy()). */
 static void deko_futex_forget_current(void);
 static void deko_futex_reset_group(void);
+
+/*
+ * Asynchronous signals of protected tasks. The engine holds the handler
+ * table; Linux keeps a "caught" disposition (a handler value no frame is ever
+ * built for: the proxy never returns to user mode) so a handled signal stays
+ * pending instead of being dropped (SIG_IGN) or killing the group. The proxy
+ * dequeues it and hands (signo, code, pid, uid) to VMPL0 with the next launch
+ * of this thread; the engine delivers it. One signal is held per task.
+ */
+struct deko_held_signal {
+	u32 signo;
+	u32 code;
+	u32 pid;
+	u32 uid;
+};
+
+static DEFINE_SPINLOCK(deko_held_signal_lock);
+static DEFINE_XARRAY(deko_held_signals);
+
+static bool deko_signal_held(pid_t pid)
+{
+	return xa_load(&deko_held_signals, pid) != NULL;
+}
+
+/* Keep a dequeued signal for the next launch of this task. */
+static void deko_hold_signal(const struct ksignal *ksig)
+{
+	struct deko_held_signal *held = kzalloc(sizeof(*held), GFP_KERNEL);
+	u32 code = (u32)ksig->info.si_code;
+	u32 pid = 0, uid = 0;
+
+	if (!held)
+		return;
+	if (ksig->info.si_code <= 0 || ksig->info.si_code == SI_USER) {
+		pid = (u32)ksig->info.si_pid;
+		uid = (u32)ksig->info.si_uid;
+	}
+	held->signo = (u32)ksig->sig;
+	held->code = code;
+	held->pid = pid;
+	held->uid = uid;
+	spin_lock(&deko_held_signal_lock);
+	if (xa_load(&deko_held_signals, current->pid) ||
+	    xa_err(xa_store(&deko_held_signals, current->pid, held, GFP_ATOMIC))) {
+		spin_unlock(&deko_held_signal_lock);
+		kfree(held);
+		return;
+	}
+	spin_unlock(&deko_held_signal_lock);
+}
+
+static bool deko_peek_held_signal(pid_t pid, struct deko_held_signal *out)
+{
+	struct deko_held_signal *held;
+	bool found = false;
+
+	spin_lock(&deko_held_signal_lock);
+	held = xa_load(&deko_held_signals, pid);
+	if (held) {
+		*out = *held;
+		found = true;
+	}
+	spin_unlock(&deko_held_signal_lock);
+	return found;
+}
+
+static void deko_drop_held_signal(pid_t pid)
+{
+	struct deko_held_signal *held;
+
+	spin_lock(&deko_held_signal_lock);
+	held = xa_erase(&deko_held_signals, pid);
+	spin_unlock(&deko_held_signal_lock);
+	kfree(held);
+}
+
+/* Dequeue one pending handled signal unless one is already held. */
+static void deko_dequeue_signal_for_engine(void)
+{
+	struct ksignal ksig;
+
+	if (!signal_pending(current) || fatal_signal_pending(current) ||
+	    deko_signal_held(current->pid))
+		return;
+	if (get_signal(&ksig))
+		deko_hold_signal(&ksig);
+}
 #define DEKO_FUTEX_PROXY_BLOCK 0x44454b7eUL
 #define DEKO_FUTEX_PROXY_WAKE 0x44454b7fUL
 
@@ -1347,8 +1434,16 @@ static long deko_finish_interrupted_syscall(sys_call_ptr_t fn,
 		if (restarts == 1)
 			pr_warn_ratelimited("Deko: restarting forwarded syscall nr=%lu after %ld pid=%d\n",
 					    regs->orig_ax, ret, current->pid);
-		if (get_signal(&ksig) && ret != -ERESTARTNOINTR)
-			return -EINTR;
+		if (deko_signal_held(current->pid))
+			return ret; /* the engine resolves the restart code */
+		if (get_signal(&ksig)) {
+			/*
+			 * A handled signal: the engine delivers it and decides
+			 * between -EINTR and a restart from its handler flags.
+			 */
+			deko_hold_signal(&ksig);
+			return ret;
+		}
 		if (ret == -ERESTART_RESTARTBLOCK)
 			ret = current->restart_block.fn(&current->restart_block);
 		else
@@ -3186,6 +3281,7 @@ void deko_task_exit(void)
 	int ret;
 
 	deko_futex_forget_current();
+	deko_drop_held_signal(current->pid);
 	if (!deko_exit_report || !current->is_monitored)
 		return;
 
@@ -3436,6 +3532,7 @@ static void deko_futex_reset_group(void)
 {
 	struct task_struct *t;
 
+	deko_drop_held_signal(current->pid);
 	rcu_read_lock();
 	for_each_thread(current, t) {
 		struct deko_futex_slot *slot, *fresh;
@@ -3443,6 +3540,15 @@ static void deko_futex_reset_group(void)
 
 		if (t == current)
 			continue;
+		/* A signal of the old invocation is not handed to the new one. */
+		{
+			struct deko_held_signal *held;
+
+			spin_lock(&deko_held_signal_lock);
+			held = xa_erase(&deko_held_signals, tid);
+			spin_unlock(&deko_held_signal_lock);
+			kfree(held);
+		}
 		fresh = kzalloc(sizeof(*fresh), GFP_ATOMIC);
 		spin_lock(&deko_futex_lock);
 		slot = xa_load(&deko_futex_slots, tid);
@@ -4841,6 +4947,16 @@ static int deko_prepare_launch_app_call(struct svsm_call *call,
 	req->user_gs_base = x86_gsbase_read_task(current);
 	req->kernel_gs_base = (u64)(cpu_kernelmode_gs_base(current_cpu) +
 				    (unsigned long)__per_cpu_start);
+	{
+		struct deko_held_signal held;
+
+		if (deko_peek_held_signal(current->pid, &held)) {
+			req->sig_signo = held.signo;
+			req->sig_code = held.code;
+			req->sig_pid = held.pid;
+			req->sig_uid = held.uid;
+		}
+	}
 	call->r8 = launch->migration_version;
 
 	return 0;
@@ -6433,6 +6549,9 @@ static int deko_run_launch_iteration(struct svsm_call *call,
 	/* A bounded monitor Busy: the proxy loop reschedules and retries. */
 	if (ret == -EAGAIN)
 		return ret;
+	/* VMPL0 queued a handed-over signal before it kicked the thread. */
+	if (ret == 0)
+		deko_drop_held_signal(current->pid);
 	if (unlikely(ret < 0)) {
 		pr_err("Failed to perform call launch protocol for task %d, err: %d pending=%d current_cpu=%u staged_target=%u staged_gen=%llu committed_owner=%u committed_gen=%llu\n",
 		       current->pid, ret, migration->pending, current_cpu,
@@ -6743,6 +6862,7 @@ void deko_proxy_loop(struct callback_head *work)
 				current->pid, current->tgid, current->comm);
 			goto err_loop;
 		}
+		deko_dequeue_signal_for_engine();
 
 		migrate_disable();
 		iteration_cpu_pinned = true;
