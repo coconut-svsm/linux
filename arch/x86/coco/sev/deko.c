@@ -21,6 +21,100 @@
 #include <linux/atomic.h>
 #include <linux/file.h>
 #include <linux/futex.h>
+
+/* Deko engine-emulated futex pseudo-operations (see deko_futex_proxy()). */
+static void deko_futex_forget_current(void);
+static void deko_futex_reset_group(void);
+
+/*
+ * Asynchronous signals of protected tasks. The engine holds the handler
+ * table; Linux keeps a "caught" disposition (a handler value no frame is ever
+ * built for: the proxy never returns to user mode) so a handled signal stays
+ * pending instead of being dropped (SIG_IGN) or killing the group. The proxy
+ * dequeues it and hands (signo, code, pid, uid) to VMPL0 with the next launch
+ * of this thread; the engine delivers it. One signal is held per task.
+ */
+struct deko_held_signal {
+	u32 signo;
+	u32 code;
+	u32 pid;
+	u32 uid;
+};
+
+static DEFINE_SPINLOCK(deko_held_signal_lock);
+static DEFINE_XARRAY(deko_held_signals);
+
+static bool deko_signal_held(pid_t pid)
+{
+	return xa_load(&deko_held_signals, pid) != NULL;
+}
+
+/* Keep a dequeued signal for the next launch of this task. */
+static void deko_hold_signal(const struct ksignal *ksig)
+{
+	struct deko_held_signal *held = kzalloc(sizeof(*held), GFP_KERNEL);
+	u32 code = (u32)ksig->info.si_code;
+	u32 pid = 0, uid = 0;
+
+	if (!held)
+		return;
+	if (ksig->info.si_code <= 0 || ksig->info.si_code == SI_USER) {
+		pid = (u32)ksig->info.si_pid;
+		uid = (u32)ksig->info.si_uid;
+	}
+	held->signo = (u32)ksig->sig;
+	held->code = code;
+	held->pid = pid;
+	held->uid = uid;
+	spin_lock(&deko_held_signal_lock);
+	if (xa_load(&deko_held_signals, current->pid) ||
+	    xa_err(xa_store(&deko_held_signals, current->pid, held, GFP_ATOMIC))) {
+		spin_unlock(&deko_held_signal_lock);
+		kfree(held);
+		return;
+	}
+	spin_unlock(&deko_held_signal_lock);
+}
+
+static bool deko_peek_held_signal(pid_t pid, struct deko_held_signal *out)
+{
+	struct deko_held_signal *held;
+	bool found = false;
+
+	spin_lock(&deko_held_signal_lock);
+	held = xa_load(&deko_held_signals, pid);
+	if (held) {
+		*out = *held;
+		found = true;
+	}
+	spin_unlock(&deko_held_signal_lock);
+	return found;
+}
+
+static void deko_drop_held_signal(pid_t pid)
+{
+	struct deko_held_signal *held;
+
+	spin_lock(&deko_held_signal_lock);
+	held = xa_erase(&deko_held_signals, pid);
+	spin_unlock(&deko_held_signal_lock);
+	kfree(held);
+}
+
+/* Dequeue one pending handled signal unless one is already held. */
+static void deko_dequeue_signal_for_engine(void)
+{
+	struct ksignal ksig;
+
+	if (!signal_pending(current) || fatal_signal_pending(current) ||
+	    deko_signal_held(current->pid))
+		return;
+	if (get_signal(&ksig))
+		deko_hold_signal(&ksig);
+}
+#define DEKO_FUTEX_PROXY_BLOCK 0x44454b7eUL
+#define DEKO_FUTEX_PROXY_WAKE 0x44454b7fUL
+
 #include <linux/hashtable.h>
 #include <linux/fs.h>
 #include <linux/magic.h>
@@ -496,10 +590,10 @@ static int deko_refresh_launch_app_context(struct svsm_call *call,
 
 static void deko_heap_donate_kick(void);
 
-static int deko_svsm_call_locked(struct svsm_call *call,
-				 int (*prepare)(struct svsm_call *,
-						struct svsm_ca *, void *),
-				 void *arg)
+static int deko_svsm_call_once(struct svsm_call *call,
+			       int (*prepare)(struct svsm_call *,
+					      struct svsm_ca *, void *),
+			       void *arg)
 {
 	struct svsm_ca *caa;
 	unsigned long flags;
@@ -540,6 +634,29 @@ out_migrate:
 		deko_heap_donate_kick();
 
 	return ret;
+}
+
+/*
+ * A monitor Busy on a Deko service call is retried here, with interrupts
+ * restored and a backoff, instead of inside the SVSM call loop: the
+ * contention may clear only after another task on this vCPU runs. Launch
+ * keeps returning -EAGAIN to the proxy loop, which reschedules itself.
+ */
+static int deko_svsm_call_locked(struct svsm_call *call,
+				 int (*prepare)(struct svsm_call *,
+						struct svsm_ca *, void *),
+				 void *arg)
+{
+	unsigned long attempt = 0;
+	int ret;
+
+	for (;;) {
+		ret = deko_svsm_call_once(call, prepare, arg);
+		if (!svsm_deko_call_busy(ret, call) ||
+		    call->rax == SVSM_EXTEND_CALL(SVSM_EXTEND_LAUNCH_APP))
+			return ret;
+		svsm_deko_busy_backoff(call, ++attempt);
+	}
 }
 
 /*
@@ -1079,6 +1196,12 @@ static int deko_process_pending_aspace_op(void)
 		WRITE_ONCE(current->thread.deko_warm_reset_count,
 			   READ_ONCE(current->thread.deko_warm_reset_count) + 1);
 		WRITE_ONCE(current->thread.deko_aspace_pending_op, 0);
+		/*
+		 * VMPL0 restored every checkpoint thread to a restart of its
+		 * futex wait and retired the threads of the invocation. Their
+		 * proxies may still sleep in a wait of the old invocation.
+		 */
+		deko_futex_reset_group();
 		break;
 	default:
 		return -EINVAL;
@@ -1718,8 +1841,16 @@ static long deko_finish_interrupted_syscall(sys_call_ptr_t fn,
 		if (restarts == 1)
 			pr_warn_ratelimited("Deko: restarting forwarded syscall nr=%lu after %ld pid=%d\n",
 					    regs->orig_ax, ret, current->pid);
-		if (get_signal(&ksig) && ret != -ERESTARTNOINTR)
-			return -EINTR;
+		if (deko_signal_held(current->pid))
+			return ret; /* the engine resolves the restart code */
+		if (get_signal(&ksig)) {
+			/*
+			 * A handled signal: the engine delivers it and decides
+			 * between -EINTR and a restart from its handler flags.
+			 */
+			deko_hold_signal(&ksig);
+			return ret;
+		}
 		if (ret == -ERESTART_RESTARTBLOCK)
 			ret = current->restart_block.fn(&current->restart_block);
 		else
@@ -2476,6 +2607,8 @@ deko_ring_entry_blocks_by_contract(const struct deko_syscall_entry *entry)
 		       !deko_ring_fd_operation_is_poll_safe(
 			       READ_ONCE(entry->di));
 	case __NR_futex:
+		if (READ_ONCE(entry->si) == DEKO_FUTEX_PROXY_BLOCK)
+			return true;
 		switch (READ_ONCE(entry->si) & FUTEX_CMD_MASK) {
 		case FUTEX_WAIT:
 		case FUTEX_WAIT_BITSET:
@@ -3190,9 +3323,10 @@ static void deko_fill_vmpl1_syscall_pt_regs(struct pt_regs *regs,
 	regs->ss = __USER_DS;
 }
 
-static int deko_queue_proxy_loop_for_task(struct task_struct *task,
-					  const char *reason,
-					  u32 launch_type)
+static int deko_queue_proxy_loop_for_task_alias(
+	struct task_struct *task, const char *reason, u32 launch_type,
+	unsigned long alias_addr, struct deko_alias_backing *alias_backing,
+	struct mm_struct *svc_mm)
 {
 	struct deko_task_work *dw;
 	int ret;
@@ -3206,6 +3340,9 @@ static int deko_queue_proxy_loop_for_task(struct task_struct *task,
 
 	init_task_work(&dw->work, deko_proxy_loop);
 	dw->launch_type = launch_type;
+	dw->alias_addr = alias_addr;
+	dw->alias_backing = alias_backing;
+	dw->svc_mm = svc_mm;
 	ret = task_work_add(task, &dw->work, TWA_RESUME);
 	if (ret) {
 		kfree(dw);
@@ -3218,6 +3355,14 @@ static int deko_queue_proxy_loop_for_task(struct task_struct *task,
 		launch_type);
 
 	return 0;
+}
+
+static int deko_queue_proxy_loop_for_task(struct task_struct *task,
+					  const char *reason,
+					  u32 launch_type)
+{
+	return deko_queue_proxy_loop_for_task_alias(task, reason, launch_type,
+						    0, NULL, NULL);
 }
 
 static int deko_pin_current_proxy_task(void)
@@ -3300,6 +3445,9 @@ int deko_prepare_clone_child_before_wake(struct task_struct *child)
 {
 	unsigned long token_low = 0;
 	unsigned long token_high = 0;
+	unsigned long alias_addr = 0;
+	struct deko_alias_backing *alias_backing = NULL;
+	struct mm_struct *svc_mm = NULL;
 	u64 mnt_ns_id = 0;
 	enum es_result res;
 	int ret;
@@ -3368,13 +3516,34 @@ int deko_prepare_clone_child_before_wake(struct task_struct *child)
 		child->pid, child->tgid, current->pid, current->tgid,
 		(unsigned long long)mnt_ns_id);
 
-	res = svsm_deko_new_app_req(child, mnt_ns_id, child->comm,
-				    DEKO_REPORT_APP_FORK_CREATE,
-				    &token_low, &token_high, DEKO_DOCKER_APPS);
+	/*
+	 * Build the child's transport alias here, in the creator's clone
+	 * window: VMPL0 keeps the shared translation tree open while Linux
+	 * serves the clone and locks it again before the creator re-enters
+	 * VMPL1.  The child's proxy runs only after that, when Linux may no
+	 * longer write this address space's paging structures, so it adopts
+	 * this alias instead of mapping one.  The registration below lets VMPL0
+	 * retain the alias for the address space before that relock.
+	 */
+	ret = deko_alloc_hidden_user_alias(current->mm, &alias_addr,
+					   DEKO_DEFAULT_SHARED_BUF_SIZE,
+					   &alias_backing, &svc_mm);
+	if (ret < 0) {
+		pr_warn("failed to build deko clone child alias pid=%d parent pid=%d ret=%d\n",
+			child->pid, current->pid, ret);
+		child->is_monitored = false;
+		return ret;
+	}
+
+	res = svsm_deko_new_thread_req(child, mnt_ns_id, alias_addr,
+				       &token_low, &token_high);
 	if (res != ES_OK) {
 		pr_warn("failed to register deko clone child pid=%d tgid=%d parent pid=%d tgid=%d res=%d\n",
 			child->pid, child->tgid, current->pid, current->tgid,
 			res);
+		deko_free_hidden_user_alias(alias_addr,
+					    DEKO_DEFAULT_SHARED_BUF_SIZE,
+					    alias_backing, svc_mm);
 		child->is_monitored = false;
 		return -EIO;
 	}
@@ -3392,15 +3561,76 @@ int deko_prepare_clone_child_before_wake(struct task_struct *child)
 	child->thread.deko_warm_reset_count = 0;
 	child->thread.deko_aspace_pending_op = 0;
 
-	ret = deko_queue_proxy_loop_for_task(
-		child, "clone", DEKO_LAUNCH_TYPE_THREAD);
-	pr_debug("Deko queued same-mm clone proxy loop child_pid=%d child_tgid=%d token_low=0x%lx token_high=0x%lx kernel_vmpl1_rsp=0x%lx ret=%d\n",
+	ret = deko_queue_proxy_loop_for_task_alias(
+		child, "clone", DEKO_LAUNCH_TYPE_THREAD, alias_addr,
+		alias_backing, svc_mm);
+	pr_debug("Deko queued same-mm clone proxy loop child_pid=%d child_tgid=%d token_low=0x%lx token_high=0x%lx kernel_vmpl1_rsp=0x%lx alias=0x%lx ret=%d\n",
 		child->pid, child->tgid, token_low, token_high,
-		child->thread.kernel_vmpl1_rsp, ret);
-	if (ret < 0)
+		child->thread.kernel_vmpl1_rsp, alias_addr, ret);
+	if (ret < 0) {
+		/*
+		 * VMPL0 already retains the alias range for this address space;
+		 * keep the mapping (it goes with the mm) and drop only our
+		 * references.
+		 */
+		deko_free_hidden_user_alias(0, 0, alias_backing, svc_mm);
 		child->is_monitored = false;
+	}
 
 	return ret;
+}
+
+/*
+ * A thread's transport alias is a VMA of the shared protected mm. Its exit
+ * report lets VMPL0 remove the thread; from then on a sibling's next kick may
+ * freeze the shared translation tree again, and unmapping the alias after the
+ * report would write frozen page tables, an RMP fault that the host cannot
+ * resolve. The proxy records its alias here, and a normal exit unmaps it in
+ * the exit call's own window, before the report, while the tree is open and
+ * owned by this thread. The shmem backing keeps the frames referenced until
+ * the proxy tears down, after VMPL0 has restored them.
+ */
+struct deko_exit_alias {
+	unsigned long addr;
+	unsigned long len;
+	bool unmapped;
+};
+
+static DEFINE_XARRAY(deko_exit_aliases);
+
+static void deko_exit_alias_record(unsigned long addr, unsigned long len)
+{
+	struct deko_exit_alias *a;
+
+	if (!addr || !len)
+		return;
+	a = kzalloc(sizeof(*a), GFP_KERNEL);
+	if (!a)
+		return; /* The late unmap below stays the fallback. */
+	a->addr = addr;
+	a->len = len;
+	if (xa_err(xa_store(&deko_exit_aliases, current->pid, a, GFP_KERNEL)))
+		kfree(a);
+}
+
+static void deko_exit_alias_unmap_early(void)
+{
+	struct deko_exit_alias *a = xa_load(&deko_exit_aliases, current->pid);
+
+	if (!a || a->unmapped || !current->mm)
+		return;
+	if (!vm_munmap(a->addr, a->len))
+		a->unmapped = true;
+}
+
+/* Forget this proxy's alias record; true when its VMA is already unmapped. */
+static bool deko_exit_alias_forget(void)
+{
+	struct deko_exit_alias *a = xa_erase(&deko_exit_aliases, current->pid);
+	bool unmapped = a && a->unmapped;
+
+	kfree(a);
+	return unmapped;
 }
 
 static int exit_lifecycle_handler(struct mm_struct *mm, unsigned long ax)
@@ -3458,6 +3688,8 @@ void deko_task_exit(void)
 {
 	int ret;
 
+	deko_futex_forget_current();
+	deko_drop_held_signal(current->pid);
 	if (!deko_exit_report || !current->is_monitored)
 		return;
 
@@ -3474,6 +3706,295 @@ void deko_task_exit(void)
 			current->pid, current->tgid, current->comm, ret);
 }
 EXPORT_SYMBOL_GPL(deko_task_exit);
+
+/*
+ * Engine-emulated futex for protected tasks.
+ *
+ * The futex word lives in protected memory that Linux cannot read. VMPL1
+ * compares it and keeps the wait queues; Linux only blocks the waiting proxy
+ * task and wakes the proxy tasks that VMPL1 names. The two pseudo-operations
+ * reach the proxy as futex(2) calls whose command bits are invalid for a
+ * real futex, so a kernel without this proxy returns -ENOSYS.
+ *
+ *   BLOCK: di = ticket, dx = timeout kind, r10 = seconds, r8 = nanoseconds
+ *   WAKE:  di = alias pointer to struct deko_futex_wake[dx], dx = count
+ *
+ * Linux decides only when a blocked proxy returns (availability). A ticket
+ * names one engine wait, so a late or repeated wake cannot end a later wait.
+ */
+#define DEKO_FUTEX_TIMEOUT_NONE 0
+#define DEKO_FUTEX_TIMEOUT_REL_MONO 1
+#define DEKO_FUTEX_TIMEOUT_ABS_MONO 2
+#define DEKO_FUTEX_TIMEOUT_ABS_REAL 3
+#define DEKO_FUTEX_WAKE_MAX 256
+/* A pre-wake that ends whichever wait its thread blocks in next. */
+#define DEKO_FUTEX_TICKET_ANY U64_MAX
+
+struct deko_futex_wake {
+	u32 tid;
+	u32 reserved;
+	u64 ticket;
+};
+
+struct deko_futex_slot {
+	pid_t tgid;
+	u64 ticket;
+	bool woken;
+	struct task_struct *waiter;
+};
+
+static DEFINE_SPINLOCK(deko_futex_lock);
+static DEFINE_XARRAY(deko_futex_slots);
+
+static bool deko_is_futex_proxy_op(unsigned long nr, u64 op)
+{
+	return nr == __NR_futex &&
+	       (op == DEKO_FUTEX_PROXY_BLOCK || op == DEKO_FUTEX_PROXY_WAKE);
+}
+
+static long deko_futex_proxy_block(u64 ticket, u64 kind, u64 sec, u64 nsec)
+{
+	struct deko_futex_slot *slot, *fresh;
+	enum hrtimer_mode mode = HRTIMER_MODE_ABS;
+	clockid_t clock = CLOCK_MONOTONIC;
+	ktime_t expires = 0;
+	bool woken;
+	long ret = 0;
+
+	switch (kind) {
+	case DEKO_FUTEX_TIMEOUT_NONE:
+		break;
+	case DEKO_FUTEX_TIMEOUT_REL_MONO:
+	case DEKO_FUTEX_TIMEOUT_ABS_MONO:
+	case DEKO_FUTEX_TIMEOUT_ABS_REAL:
+		if (nsec >= NSEC_PER_SEC || sec > (u64)KTIME_SEC_MAX)
+			return -EINVAL;
+		expires = ktime_set(sec, nsec);
+		if (kind == DEKO_FUTEX_TIMEOUT_REL_MONO)
+			expires = ktime_add_safe(ktime_get(), expires);
+		else if (kind == DEKO_FUTEX_TIMEOUT_ABS_REAL)
+			clock = CLOCK_REALTIME;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	fresh = kzalloc(sizeof(*fresh), GFP_KERNEL);
+	if (!fresh)
+		return -ENOMEM;
+
+	spin_lock(&deko_futex_lock);
+	slot = xa_load(&deko_futex_slots, current->pid);
+	if (slot && slot->woken &&
+	    (slot->ticket == ticket || slot->ticket == DEKO_FUTEX_TICKET_ANY)) {
+		/* The wake for this wait arrived before the proxy blocked. */
+		xa_erase(&deko_futex_slots, current->pid);
+		spin_unlock(&deko_futex_lock);
+		kfree(slot);
+		kfree(fresh);
+		return 0;
+	}
+	if (!slot) {
+		if (xa_err(xa_store(&deko_futex_slots, current->pid, fresh,
+				    GFP_ATOMIC))) {
+			spin_unlock(&deko_futex_lock);
+			kfree(fresh);
+			return -ENOMEM;
+		}
+		slot = fresh;
+		fresh = NULL;
+	}
+	slot->tgid = current->tgid;
+	slot->ticket = ticket;
+	slot->woken = false;
+	slot->waiter = current;
+	spin_unlock(&deko_futex_lock);
+	kfree(fresh);
+
+	for (;;) {
+		set_current_state(TASK_INTERRUPTIBLE);
+		if (READ_ONCE(slot->woken))
+			break;
+		if (signal_pending(current)) {
+			ret = -EINTR;
+			break;
+		}
+		if (kind == DEKO_FUTEX_TIMEOUT_NONE) {
+			schedule();
+			continue;
+		}
+		if (!schedule_hrtimeout_range_clock(&expires,
+						    current->timer_slack_ns,
+						    mode, clock)) {
+			ret = -ETIMEDOUT;
+			break;
+		}
+	}
+	__set_current_state(TASK_RUNNING);
+
+	spin_lock(&deko_futex_lock);
+	woken = slot->woken;
+	slot->waiter = NULL;
+	xa_erase(&deko_futex_slots, current->pid);
+	spin_unlock(&deko_futex_lock);
+	kfree(slot);
+	return woken ? 0 : ret;
+}
+
+static bool deko_futex_target_in_group(pid_t tid)
+{
+	struct task_struct *task;
+	bool same;
+
+	rcu_read_lock();
+	task = find_task_by_pid_ns(tid, &init_pid_ns);
+	same = task && same_thread_group(task, current);
+	rcu_read_unlock();
+	return same;
+}
+
+static long deko_futex_proxy_wake(u64 uaddr, u64 count)
+{
+	struct deko_futex_wake *wakes;
+	struct mm_struct *svc = READ_ONCE(current->thread.deko_svc_mm);
+	struct mm_struct *saved_mm = NULL;
+	unsigned long missing;
+	long woken = 0;
+	u64 i;
+
+	if (count == 0 || count > DEKO_FUTEX_WAKE_MAX)
+		return -EINVAL;
+	wakes = kmalloc_array(count, sizeof(*wakes), GFP_KERNEL);
+	if (!wakes)
+		return -ENOMEM;
+	/* Read the staged list through the service address space. */
+	if (svc)
+		saved_mm = deko_svc_mm_enter(svc);
+	missing = copy_from_user(wakes, (const void __user *)uaddr,
+				 count * sizeof(wakes[0]));
+	deko_svc_mm_exit(svc, saved_mm);
+	if (missing) {
+		kfree(wakes);
+		return -EFAULT;
+	}
+
+	for (i = 0; i < count; i++) {
+		struct deko_futex_slot *slot, *fresh = NULL;
+		pid_t tid = (pid_t)wakes[i].tid;
+
+		if (tid <= 0 || !deko_futex_target_in_group(tid))
+			continue;
+		fresh = kzalloc(sizeof(*fresh), GFP_KERNEL);
+		spin_lock(&deko_futex_lock);
+		slot = xa_load(&deko_futex_slots, tid);
+		if (slot && slot->tgid != current->tgid) {
+			spin_unlock(&deko_futex_lock);
+			kfree(fresh);
+			continue;
+		}
+		if (slot && slot->waiter) {
+			if (slot->ticket == wakes[i].ticket) {
+				WRITE_ONCE(slot->woken, true);
+				wake_up_process(slot->waiter);
+				woken++;
+			}
+		} else if (slot) {
+			/* A stale early wake: keep only the newest ticket. */
+			if (slot->ticket != DEKO_FUTEX_TICKET_ANY)
+				slot->ticket = wakes[i].ticket;
+			slot->woken = true;
+			woken++;
+		} else if (fresh && !xa_err(xa_store(&deko_futex_slots, tid,
+						     fresh, GFP_ATOMIC))) {
+			fresh->tgid = current->tgid;
+			fresh->ticket = wakes[i].ticket;
+			fresh->woken = true;
+			fresh = NULL;
+			woken++;
+		}
+		spin_unlock(&deko_futex_lock);
+		kfree(fresh);
+	}
+	kfree(wakes);
+	return woken;
+}
+
+static long deko_futex_proxy(struct deko_syscall_body *syscall_body)
+{
+	if (syscall_body->si == DEKO_FUTEX_PROXY_BLOCK)
+		return deko_futex_proxy_block(syscall_body->di, syscall_body->dx,
+					      syscall_body->r10,
+					      syscall_body->r8);
+	return deko_futex_proxy_wake(syscall_body->di, syscall_body->dx);
+}
+
+/*
+ * After a warm reset of this thread group: wake every sibling proxy blocked
+ * in an engine futex wait, and pre-wake every other sibling, so a BLOCK it
+ * issued before the reset but has not slept on yet returns at once. VMPL0
+ * already restored each checkpoint thread to a restart of its wait (or
+ * retired it); an early return is a spurious wakeup for the engine, so this
+ * affects availability only.
+ */
+static void deko_futex_reset_group(void)
+{
+	struct task_struct *t;
+
+	deko_drop_held_signal(current->pid);
+	rcu_read_lock();
+	for_each_thread(current, t) {
+		struct deko_futex_slot *slot, *fresh;
+		pid_t tid = t->pid;
+
+		if (t == current)
+			continue;
+		/* A signal of the old invocation is not handed to the new one. */
+		{
+			struct deko_held_signal *held;
+
+			spin_lock(&deko_held_signal_lock);
+			held = xa_erase(&deko_held_signals, tid);
+			spin_unlock(&deko_held_signal_lock);
+			kfree(held);
+		}
+		fresh = kzalloc(sizeof(*fresh), GFP_ATOMIC);
+		spin_lock(&deko_futex_lock);
+		slot = xa_load(&deko_futex_slots, tid);
+		if (slot && slot->tgid != current->tgid) {
+			/* Not ours. */
+		} else if (slot && slot->waiter) {
+			WRITE_ONCE(slot->woken, true);
+			wake_up_process(slot->waiter);
+		} else if (slot) {
+			slot->ticket = DEKO_FUTEX_TICKET_ANY;
+			slot->woken = true;
+		} else if (fresh && !xa_err(xa_store(&deko_futex_slots, tid,
+						     fresh, GFP_ATOMIC))) {
+			fresh->tgid = current->tgid;
+			fresh->ticket = DEKO_FUTEX_TICKET_ANY;
+			fresh->woken = true;
+			fresh = NULL;
+		}
+		spin_unlock(&deko_futex_lock);
+		kfree(fresh);
+	}
+	rcu_read_unlock();
+}
+
+/* Drop a futex slot this task still owns (early wake that was never used). */
+static void deko_futex_forget_current(void)
+{
+	struct deko_futex_slot *slot;
+
+	spin_lock(&deko_futex_lock);
+	slot = xa_load(&deko_futex_slots, current->pid);
+	if (slot && !slot->waiter && slot->tgid == current->tgid)
+		xa_erase(&deko_futex_slots, current->pid);
+	else
+		slot = NULL;
+	spin_unlock(&deko_futex_lock);
+	kfree(slot);
+}
 
 static int deko_app_handle_system_calls_pre(
 	struct mm_struct *mm, const struct deko_syscall_body *syscall_body,
@@ -3615,10 +4136,43 @@ static int deko_app_handle_system_calls(
 	 * proxy call do_exit() after cleanup.
 	 */
 	if (is_exit_syscall(syscall_nr)) {
+		/*
+		 * A thread exit may carry the engine's CLONE_CHILD_CLEARTID wake
+		 * (si = WAKE, dx = alias records, r10 = count): Linux never saw
+		 * the protected tid word.
+		 */
+		if (syscall_nr == __NR_exit &&
+		    syscall_body->si == DEKO_FUTEX_PROXY_WAKE && syscall_body->r10)
+			deko_futex_proxy_wake(syscall_body->dx, syscall_body->r10);
+		/*
+		 * exit_group ends every thread of the protected context: mark the
+		 * group exit and kill the sibling proxies, which report their own
+		 * lifecycle exits as they die. This task unwinds its proxy loop.
+		 */
+		if (syscall_nr == __NR_exit_group) {
+			struct signal_struct *sig = current->signal;
+
+			spin_lock_irq(&current->sighand->siglock);
+			if (!(sig->flags & SIGNAL_GROUP_EXIT) &&
+			    !sig->group_exec_task) {
+				sig->group_exit_code =
+					(int)((syscall_body->di & 0xff) << 8);
+				sig->flags = SIGNAL_GROUP_EXIT;
+				zap_other_threads(current);
+			}
+			spin_unlock_irq(&current->sighand->siglock);
+		}
+		/* After the clear-tid wake, which reads the alias records. */
+		deko_exit_alias_unmap_early();
 		ret = exit_lifecycle_handler(current->mm, syscall_body->di);
 		if (ret < 0)
 			return ret;
 		syscall_body->ax = 0;
+		return 0;
+	}
+
+	if (deko_is_futex_proxy_op(syscall_nr, syscall_body->si)) {
+		syscall_body->ax = deko_futex_proxy(syscall_body);
 		return 0;
 	}
 
@@ -4801,6 +5355,16 @@ static int deko_prepare_launch_app_call(struct svsm_call *call,
 	req->user_gs_base = x86_gsbase_read_task(current);
 	req->kernel_gs_base = (u64)(cpu_kernelmode_gs_base(current_cpu) +
 				    (unsigned long)__per_cpu_start);
+	{
+		struct deko_held_signal held;
+
+		if (deko_peek_held_signal(current->pid, &held)) {
+			req->sig_signo = held.signo;
+			req->sig_code = held.code;
+			req->sig_pid = held.pid;
+			req->sig_uid = held.uid;
+		}
+	}
 	call->r8 = launch->migration_version;
 
 	return 0;
@@ -6393,6 +6957,9 @@ static int deko_run_launch_iteration(struct svsm_call *call,
 	/* A bounded monitor Busy: the proxy loop reschedules and retries. */
 	if (ret == -EAGAIN)
 		return ret;
+	/* VMPL0 queued a handed-over signal before it kicked the thread. */
+	if (ret == 0)
+		deko_drop_held_signal(current->pid);
 	if (unlikely(ret < 0)) {
 		pr_err("Failed to perform call launch protocol for task %d, err: %d pending=%d current_cpu=%u staged_target=%u staged_gen=%llu committed_owner=%u committed_gen=%llu\n",
 		       current->pid, ret, migration->pending, current_cpu,
@@ -6583,6 +7150,11 @@ void deko_proxy_loop(struct callback_head *work)
 		pr_debug("Skipping Deko proxy loop for exiting task pid=%d tgid=%d comm=%s mm=%px fatal_signal=%d\n",
 			current->pid, current->tgid, current->comm, current->mm,
 			fatal_signal_pending(current));
+		/*
+		 * An adopted alias stays mapped (the tree may be frozen); it goes
+		 * with the mm.  Drop only the references the creator handed over.
+		 */
+		deko_free_hidden_user_alias(0, 0, dw->alias_backing, dw->svc_mm);
 		kfree(dw);
 		return;
 	}
@@ -6608,9 +7180,24 @@ void deko_proxy_loop(struct callback_head *work)
 		raw_smp_processor_id(), current->is_monitored,
 		dw->launch_type);
 
-	errno = deko_alloc_hidden_user_alias(current->mm, &alias_addr,
-					     DEKO_DEFAULT_SHARED_BUF_SIZE,
-					     &alias_backing, &svc_mm);
+	if (dw->alias_addr) {
+		/*
+		 * A thread child: its creator built and registered this alias in
+		 * its clone window.  Mapping a new one here would write the shared
+		 * paging structures while VMPL0 holds them frozen.
+		 */
+		alias_addr = dw->alias_addr;
+		alias_backing = dw->alias_backing;
+		svc_mm = dw->svc_mm;
+		dw->alias_addr = 0;
+		dw->alias_backing = NULL;
+		dw->svc_mm = NULL;
+		errno = 0;
+	} else {
+		errno = deko_alloc_hidden_user_alias(current->mm, &alias_addr,
+						     DEKO_DEFAULT_SHARED_BUF_SIZE,
+						     &alias_backing, &svc_mm);
+	}
 	if (!errno)
 		WRITE_ONCE(current->thread.deko_svc_mm, svc_mm);
 	if (errno < 0) {
@@ -6654,6 +7241,7 @@ void deko_proxy_loop(struct callback_head *work)
 
 	buf->alias_buf = (void *)alias_addr;
 	buf->alias_len = DEKO_DEFAULT_SHARED_BUF_SIZE;
+	deko_exit_alias_record(alias_addr, DEKO_DEFAULT_SHARED_BUF_SIZE);
 	pr_debug("Deko proxy loop shared buffer pid=%d tgid=%d buf=%px payload=%px alias=%px alias_len=0x%lx ring_enabled=%d ring_poll=%d launch_identity=0x%llx\n",
 		current->pid, current->tgid, buf, buf->buf, buf->alias_buf,
 		(unsigned long)buf->alias_len,
@@ -6682,6 +7270,7 @@ void deko_proxy_loop(struct callback_head *work)
 				current->pid, current->tgid, current->comm);
 			goto err_loop;
 		}
+		deko_dequeue_signal_for_engine();
 
 		migrate_disable();
 		iteration_cpu_pinned = true;
@@ -6842,10 +7431,24 @@ err_alias:
 	}
 
 	WRITE_ONCE(current->thread.deko_svc_mm, NULL);
+	if (deko_exit_alias_forget())
+		alias_addr = 0; /* Unmapped in the exit window. */
+	else if (!normal_exit && ((current->signal->flags & SIGNAL_GROUP_EXIT) ||
+				   atomic_read(&current->signal->live) > 1))
+		/*
+		 * A sibling killed by a group exit, or a thread that leaves
+		 * abnormally (e.g. retired by a warm reset) while siblings
+		 * live: a sibling may freeze the tree again right after this
+		 * report, so do not write the page tables here. exit_mmap()
+		 * removes the VMA once the last member's report opened the
+		 * tree.
+		 */
+		alias_addr = 0;
 	deko_free_hidden_user_alias(alias_addr, DEKO_DEFAULT_SHARED_BUF_SIZE,
 				    alias_backing, svc_mm);
 
 err_pin:
+	deko_free_hidden_user_alias(0, 0, dw->alias_backing, dw->svc_mm);
 	kfree(dw);
 
 	/*

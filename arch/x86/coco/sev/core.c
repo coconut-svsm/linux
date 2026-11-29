@@ -83,6 +83,70 @@ static phys_addr_t deko_ifc_policy_engine_mem = 0;
  * loop, which re-enables interrupts and reschedules before it retries.
  */
 #define DEKO_LAUNCH_BUSY_RETRIES 64
+
+/*
+ * The same holds for the Deko service calls a protected task issues around
+ * its own requests: thread registration and exit reports, address-space
+ * operations, executable-range transitions and task migration. Their monitor
+ * Busy can wait on a sibling thread of the same address space, possibly on
+ * this vCPU, or on a TLB shootdown. Retrying them here with interrupts
+ * disabled and without bound can soft-lock the vCPU, so after a bounded
+ * number of rounds the Busy returns to the caller, which retries with
+ * interrupts restored (svsm_deko_call_busy, svsm_deko_busy_backoff).
+ */
+static bool deko_busy_returns_to_caller(u64 rax)
+{
+	switch (rax) {
+	case SVSM_EXTEND_CALL(SVSM_EXTEND_LAUNCH_APP):
+	case SVSM_EXTEND_CALL(SVSM_EXTEND_REPORT_APP):
+	case SVSM_EXTEND_CALL(SVSM_EXTEND_ASPACE_OP):
+	case SVSM_EXTEND_CALL(SVSM_EXTEND_EXEC_RANGE_READY):
+	case SVSM_EXTEND_CALL(SVSM_EXTEND_EXEC_RANGE_UNLIFT):
+	case SVSM_EXTEND_CALL(SVSM_EXTEND_TASK_MIGRATE):
+		return true;
+	default:
+		return false;
+	}
+}
+
+bool svsm_deko_call_busy(int ret, const struct svsm_call *call)
+{
+	return ret == -EAGAIN && call->rax_out == SVSM_ERR_BUSY &&
+	       deko_busy_returns_to_caller(call->rax);
+}
+
+/* Back off between caller-level retries of a Busy Deko service call. */
+void svsm_deko_busy_backoff(const struct svsm_call *call, unsigned long attempt)
+{
+	unsigned long us = attempt < 1000 ? attempt : 1000;
+
+	/*
+	 * Every caller runs in sleepable process context with interrupts
+	 * restored and no spinlock held: the proxy loop, the do_exit() and
+	 * exit-syscall reports, the memory and exec-range notifications (under
+	 * mmap_lock or mutexes only) and the clone hook. preemptible() cannot
+	 * say so here: this kernel is PREEMPT_VOLUNTARY without preempt
+	 * counting, so preemptible() is always 0 and the previous backoff never
+	 * scheduled. The monitor's Busy usually waits for another task of the
+	 * same address space, and proxies are pinned to their creator's vCPU,
+	 * so that task may need this vCPU: yield, then sleep. Interrupt context
+	 * or disabled interrupts (not expected) fall back to a bounded spin.
+	 */
+	if (!in_interrupt() && !irqs_disabled()) {
+		if (attempt < 16)
+			cond_resched();
+		else
+			usleep_range(us, 2 * us);
+	} else if (attempt < 16) {
+		cpu_relax();
+	} else {
+		udelay(us);
+	}
+	if (attempt == (1UL << 10) || attempt == (1UL << 16))
+		pr_err("SEV: Deko SVSM call 0x%llx still busy after %lu caller retries cpu=%d pid=%d comm=%s irqs_disabled=%d\n",
+		       call->rax, attempt, raw_smp_processor_id(), current->pid,
+		       current->comm, irqs_disabled() ? 1 : 0);
+}
 #define SNP_VMSA_ACK_POLL_RETRIES 10000
 #define SNP_VMSA_TOMBSTONE_RETRIES 1024
 
@@ -578,7 +642,7 @@ int svsm_perform_call_protocol(struct svsm_call *call)
 	unsigned long flags;
 	struct ghcb *ghcb;
 	bool vmsa_lifecycle;
-	bool deko_launch;
+	bool deko_bounded_busy;
 	unsigned int busy_retries = 0;
 	unsigned long total_retries = 0;
 	int ret;
@@ -586,7 +650,7 @@ int svsm_perform_call_protocol(struct svsm_call *call)
 	vmsa_lifecycle = call->rax == SVSM_CORE_CALL(SVSM_CORE_CREATE_VCPU) ||
 			 call->rax == SVSM_CORE_CALL(SVSM_CORE_DELETE_VCPU) ||
 			 call->rax == SVSM_CORE_CALL(SVSM_CORE_QUERY_DELETED_VCPU);
-	deko_launch = call->rax == SVSM_EXTEND_CALL(SVSM_EXTEND_LAUNCH_APP);
+	deko_bounded_busy = deko_busy_returns_to_caller(call->rax);
 	flags = native_local_irq_save();
 
 	if (sev_cfg.ghcbs_initialized)
@@ -611,7 +675,7 @@ int svsm_perform_call_protocol(struct svsm_call *call)
 				break;
 			}
 			cpu_relax();
-		} else if (ret == -EAGAIN && deko_launch &&
+		} else if (ret == -EAGAIN && deko_bounded_busy &&
 			   call->rax_out == SVSM_ERR_BUSY) {
 			/* Leave ret as -EAGAIN for the caller to retry. */
 			if (++busy_retries >= DEKO_LAUNCH_BUSY_RETRIES)
@@ -1921,11 +1985,14 @@ static void deko_fill_req_regions(struct deko_new_app_req *req,
 	}
 }
 
-enum es_result svsm_deko_new_app_req(struct task_struct *task, u64 ns_id,
-				     const char *launch_identity,
-				     u64 report_kind, unsigned long *token_low,
-				     unsigned long *token_high,
-				     enum deko_new_app_type ty)
+static enum es_result __svsm_deko_new_app_req(struct task_struct *task,
+					      u64 ns_id,
+					      const char *launch_identity,
+					      u64 report_kind,
+					      unsigned long *token_low,
+					      unsigned long *token_high,
+					      enum deko_new_app_type ty,
+					      unsigned long transport_alias)
 {
 	enum es_result ret = ES_OK;
 	phys_addr_t req_pa;
@@ -1934,6 +2001,7 @@ enum es_result svsm_deko_new_app_req(struct task_struct *task, u64 ns_id,
 	struct svsm_call call = { 0 };
 	bool creation = report_kind != DEKO_REPORT_APP_LIFECYCLE;
 	bool data_pins_ready = false;
+	unsigned long busy_attempts = 0;
 	unsigned long flags;
 	int call_ret;
 
@@ -1960,6 +2028,7 @@ enum es_result svsm_deko_new_app_req(struct task_struct *task, u64 ns_id,
 	tmp->kernel_gs_base = cpu_kernelmode_gs_base(task_cpu(task)) +
 		(unsigned long)__per_cpu_start;
 	tmp->app_type = ty;
+	tmp->transport_alias = transport_alias;
 
 	strscpy(tmp->comm, task->comm, sizeof(tmp->comm));
 	if (launch_identity && launch_identity[0])
@@ -2049,6 +2118,7 @@ enum es_result svsm_deko_new_app_req(struct task_struct *task, u64 ns_id,
 		creation ? 1 : 0);
 	log_report_app_cpu_tss_sp2(task, tmp);
 
+retry_busy:
 	local_irq_save(flags);
 
 	/* Re-use the SVSM buffer for allocating the request body. */
@@ -2080,6 +2150,15 @@ enum es_result svsm_deko_new_app_req(struct task_struct *task, u64 ns_id,
 		req->version = DEKO_NEW_APP_REQ_VERSION_V3;
 		req->req_size = DEKO_NEW_APP_REQ_SIZE_V3;
 		call_ret = svsm_perform_call_protocol(&call);
+	}
+	if (svsm_deko_call_busy(call_ret, &call)) {
+		/*
+		 * The monitor reported contention. Retry with interrupts restored:
+		 * the CAA buffer is per CPU, so the request is copied again.
+		 */
+		local_irq_restore(flags);
+		svsm_deko_busy_backoff(&call, ++busy_attempts);
+		goto retry_busy;
 	}
 	memcpy(tmp, req, sizeof(*tmp));
 
@@ -2119,6 +2198,33 @@ enum es_result svsm_deko_new_app_req(struct task_struct *task, u64 ns_id,
 out_free:
 	kfree(tmp);
 	return ret;
+}
+
+enum es_result svsm_deko_new_app_req(struct task_struct *task, u64 ns_id,
+				     const char *launch_identity,
+				     u64 report_kind, unsigned long *token_low,
+				     unsigned long *token_high,
+				     enum deko_new_app_type ty)
+{
+	return __svsm_deko_new_app_req(task, ns_id, launch_identity,
+				       report_kind, token_low, token_high, ty,
+				       0);
+}
+
+/*
+ * Register a same-mm thread child.  The creator calls this inside its clone
+ * window; VMPL0 retains the child's transport alias for the address space
+ * before the creator's tree is locked again.
+ */
+enum es_result svsm_deko_new_thread_req(struct task_struct *child, u64 ns_id,
+					unsigned long transport_alias,
+					unsigned long *token_low,
+					unsigned long *token_high)
+{
+	return __svsm_deko_new_app_req(child, ns_id, child->comm,
+				       DEKO_REPORT_APP_FORK_CREATE, token_low,
+				       token_high, DEKO_DOCKER_APPS,
+				       transport_alias);
 }
 
 static void unshare_all_memory(void)
