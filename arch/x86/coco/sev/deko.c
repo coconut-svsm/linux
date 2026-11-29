@@ -24,6 +24,7 @@
 
 /* Deko engine-emulated futex pseudo-operations (see deko_futex_proxy()). */
 static void deko_futex_forget_current(void);
+static void deko_futex_reset_group(void);
 #define DEKO_FUTEX_PROXY_BLOCK 0x44454b7eUL
 #define DEKO_FUTEX_PROXY_WAKE 0x44454b7fUL
 
@@ -701,6 +702,12 @@ static int deko_process_pending_aspace_op(void)
 		WRITE_ONCE(current->thread.deko_warm_reset_count,
 			   READ_ONCE(current->thread.deko_warm_reset_count) + 1);
 		WRITE_ONCE(current->thread.deko_aspace_pending_op, 0);
+		/*
+		 * VMPL0 restored every checkpoint thread to a restart of its
+		 * futex wait and retired the threads of the invocation. Their
+		 * proxies may still sleep in a wait of the old invocation.
+		 */
+		deko_futex_reset_group();
 		break;
 	default:
 		return -EINVAL;
@@ -3216,6 +3223,8 @@ EXPORT_SYMBOL_GPL(deko_task_exit);
 #define DEKO_FUTEX_TIMEOUT_ABS_MONO 2
 #define DEKO_FUTEX_TIMEOUT_ABS_REAL 3
 #define DEKO_FUTEX_WAKE_MAX 256
+/* A pre-wake that ends whichever wait its thread blocks in next. */
+#define DEKO_FUTEX_TICKET_ANY U64_MAX
 
 struct deko_futex_wake {
 	u32 tid;
@@ -3272,7 +3281,8 @@ static long deko_futex_proxy_block(u64 ticket, u64 kind, u64 sec, u64 nsec)
 
 	spin_lock(&deko_futex_lock);
 	slot = xa_load(&deko_futex_slots, current->pid);
-	if (slot && slot->ticket == ticket && slot->woken) {
+	if (slot && slot->woken &&
+	    (slot->ticket == ticket || slot->ticket == DEKO_FUTEX_TICKET_ANY)) {
 		/* The wake for this wait arrived before the proxy blocked. */
 		xa_erase(&deko_futex_slots, current->pid);
 		spin_unlock(&deko_futex_lock);
@@ -3386,7 +3396,8 @@ static long deko_futex_proxy_wake(u64 uaddr, u64 count)
 			}
 		} else if (slot) {
 			/* A stale early wake: keep only the newest ticket. */
-			slot->ticket = wakes[i].ticket;
+			if (slot->ticket != DEKO_FUTEX_TICKET_ANY)
+				slot->ticket = wakes[i].ticket;
 			slot->woken = true;
 			woken++;
 		} else if (fresh && !xa_err(xa_store(&deko_futex_slots, tid,
@@ -3411,6 +3422,49 @@ static long deko_futex_proxy(struct deko_syscall_body *syscall_body)
 					      syscall_body->r10,
 					      syscall_body->r8);
 	return deko_futex_proxy_wake(syscall_body->di, syscall_body->dx);
+}
+
+/*
+ * After a warm reset of this thread group: wake every sibling proxy blocked
+ * in an engine futex wait, and pre-wake every other sibling, so a BLOCK it
+ * issued before the reset but has not slept on yet returns at once. VMPL0
+ * already restored each checkpoint thread to a restart of its wait (or
+ * retired it); an early return is a spurious wakeup for the engine, so this
+ * affects availability only.
+ */
+static void deko_futex_reset_group(void)
+{
+	struct task_struct *t;
+
+	rcu_read_lock();
+	for_each_thread(current, t) {
+		struct deko_futex_slot *slot, *fresh;
+		pid_t tid = t->pid;
+
+		if (t == current)
+			continue;
+		fresh = kzalloc(sizeof(*fresh), GFP_ATOMIC);
+		spin_lock(&deko_futex_lock);
+		slot = xa_load(&deko_futex_slots, tid);
+		if (slot && slot->tgid != current->tgid) {
+			/* Not ours. */
+		} else if (slot && slot->waiter) {
+			WRITE_ONCE(slot->woken, true);
+			wake_up_process(slot->waiter);
+		} else if (slot) {
+			slot->ticket = DEKO_FUTEX_TICKET_ANY;
+			slot->woken = true;
+		} else if (fresh && !xa_err(xa_store(&deko_futex_slots, tid,
+						     fresh, GFP_ATOMIC))) {
+			fresh->tgid = current->tgid;
+			fresh->ticket = DEKO_FUTEX_TICKET_ANY;
+			fresh->woken = true;
+			fresh = NULL;
+		}
+		spin_unlock(&deko_futex_lock);
+		kfree(fresh);
+	}
+	rcu_read_unlock();
 }
 
 /* Drop a futex slot this task still owns (early wake that was never used). */
@@ -6851,12 +6905,15 @@ err_alias:
 	WRITE_ONCE(current->thread.deko_svc_mm, NULL);
 	if (deko_exit_alias_forget())
 		alias_addr = 0; /* Unmapped in the exit window. */
-	else if (!normal_exit && (current->signal->flags & SIGNAL_GROUP_EXIT))
+	else if (!normal_exit && ((current->signal->flags & SIGNAL_GROUP_EXIT) ||
+				   atomic_read(&current->signal->live) > 1))
 		/*
-		 * A sibling killed by a group exit: a sibling still in a
-		 * launch may have frozen the tree again after the report, so
-		 * do not write the page tables here. exit_mmap() removes the
-		 * VMA once the last member's report has opened the tree.
+		 * A sibling killed by a group exit, or a thread that leaves
+		 * abnormally (e.g. retired by a warm reset) while siblings
+		 * live: a sibling may freeze the tree again right after this
+		 * report, so do not write the page tables here. exit_mmap()
+		 * removes the VMA once the last member's report opened the
+		 * tree.
 		 */
 		alias_addr = 0;
 	deko_free_hidden_user_alias(alias_addr, DEKO_DEFAULT_SHARED_BUF_SIZE,
