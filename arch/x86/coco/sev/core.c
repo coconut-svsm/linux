@@ -2053,14 +2053,23 @@ static enum es_result __svsm_deko_new_app_req(struct task_struct *task,
 		 * Pin every currently-present private data leaf before publishing
 		 * the launch layout. VMPL0 treats the marker only as a liveness
 		 * handshake and independently rewalks each leaf before admission.
+		 *
+		 * p22: not for a same-mm thread report (transport_alias != 0).
+		 * That thread joins an address space whose data leaves VMPL0
+		 * already owns and pins. The scan pins with FOLL_WRITE, so inside
+		 * the creator's clone window it would COW every present read-only
+		 * private page into a new writable leaf that VMPL0 never admitted,
+		 * and the creator's next entry would be refused.
 		 */
-		data_pin_ret = deko_pin_present_private_data_vmas(task->mm,
-							   "app-report");
-		if (data_pin_ret < 0) {
-			pr_err("report_app data pin scan failed: pid=%d comm=%s ret=%d\n",
-			       task->pid, task->comm, data_pin_ret);
-			ret = ES_UNSUPPORTED;
-			goto out_free;
+		if (!transport_alias) {
+			data_pin_ret = deko_pin_present_private_data_vmas(task->mm,
+								   "app-report");
+			if (data_pin_ret < 0) {
+				pr_err("report_app data pin scan failed: pid=%d comm=%s ret=%d\n",
+				       task->pid, task->comm, data_pin_ret);
+				ret = ES_UNSUPPORTED;
+				goto out_free;
+			}
 		}
 		data_pins_ready = true;
 
