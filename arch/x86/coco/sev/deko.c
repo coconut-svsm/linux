@@ -3366,21 +3366,44 @@ static bool deko_futex_block_signalled(void)
 	return fatal_signal_pending(current) || deko_signal_held(current->pid);
 }
 
-/* Remaining time of an interrupted relative BLOCK, as a struct timespec. */
-static void deko_futex_block_write_remainder(u64 rem_uaddr, ktime_t expires)
+/*
+ * Remaining time of an interrupted relative BLOCK, as a struct timespec,
+ * written to the engine's transport alias. The futex proxy runs before
+ * deko_app_handle_system_calls() enters the service mm, i.e. on the protected
+ * mm whose page tables VMPL0 keeps frozen; like deko_futex_proxy_wake(), touch
+ * the alias only through the service mm, where the same shmem frames are
+ * mapped with pre-inserted PTEs. Without a service mm nothing is written.
+ * A failed write returns -EFAULT, as nanosleep(2) does for an unwritable rem.
+ */
+static long deko_futex_block_write_remainder(u64 rem_uaddr, ktime_t expires)
 {
+	struct mm_struct *svc = READ_ONCE(current->thread.deko_svc_mm);
+	struct mm_struct *saved_mm;
 	struct __kernel_timespec ts;
 	ktime_t left = ktime_sub(expires, ktime_get());
 	struct timespec64 t;
+	unsigned long missing;
 
+	if (!svc) {
+		pr_warn_ratelimited("Deko: futex block pid=%d: no service mm for the remainder\n",
+				    current->pid);
+		return -EFAULT;
+	}
 	if (ktime_compare(left, 0) < 0)
 		left = 0;
 	t = ktime_to_timespec64(left);
 	ts.tv_sec = t.tv_sec;
 	ts.tv_nsec = t.tv_nsec;
-	if (copy_to_user((void __user *)(unsigned long)rem_uaddr, &ts, sizeof(ts)))
+	saved_mm = deko_svc_mm_enter(svc);
+	missing = copy_to_user((void __user *)(unsigned long)rem_uaddr, &ts,
+			       sizeof(ts));
+	deko_svc_mm_exit(svc, saved_mm);
+	if (missing) {
 		pr_warn_ratelimited("Deko: futex block pid=%d: remainder write failed\n",
 				    current->pid);
+		return -EFAULT;
+	}
+	return 0;
 }
 
 static long deko_futex_proxy_block(u64 ticket, u64 kind, u64 sec, u64 nsec,
@@ -3486,9 +3509,12 @@ static long deko_futex_proxy_block(u64 ticket, u64 kind, u64 sec, u64 nsec,
 	xa_erase(&deko_futex_slots, current->pid);
 	spin_unlock(&deko_futex_lock);
 	kfree(slot);
+	/* -EINTR stays the interrupted result; only a failed remainder
+	 * write turns it into -EFAULT, as in nanosleep(2). */
 	if (!woken && ret == -EINTR && rem_uaddr &&
-	    kind == DEKO_FUTEX_TIMEOUT_REL_MONO)
-		deko_futex_block_write_remainder(rem_uaddr, expires);
+	    kind == DEKO_FUTEX_TIMEOUT_REL_MONO &&
+	    deko_futex_block_write_remainder(rem_uaddr, expires))
+		ret = -EFAULT;
 	return woken ? 0 : ret;
 }
 
