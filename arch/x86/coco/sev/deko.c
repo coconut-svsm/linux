@@ -21,6 +21,7 @@
 #include <linux/atomic.h>
 #include <linux/file.h>
 #include <linux/futex.h>
+#include <linux/sched/coredump.h>
 
 /* Deko engine-emulated futex pseudo-operations (see deko_futex_proxy()). */
 static void deko_futex_forget_current(void);
@@ -7266,6 +7267,19 @@ void deko_proxy_loop(struct callback_head *work)
 	current->deko_data_alias_canary_foreign_pfn_bits = 0;
 
 	current->is_monitored = true;
+	/*
+	 * Linux must never dump a protected address space. A core dump reads
+	 * user memory through the protected mm (vfs_coredump() ->
+	 * dump_vma_snapshot() copy_from_user()s every file mapping's first
+	 * bytes, then the dump copies pages), and such an access from this
+	 * proxy never completes. A default-action fatal signal (abort()'s
+	 * SIGABRT, a raised SIGSEGV) reaches it through get_signal() in
+	 * deko_dequeue_signal_for_engine(). Not dumpable, coredump_skip()
+	 * returns before touching user memory and the group still dies of the
+	 * signal. Threads share the mm; a fork child inherits the flag and
+	 * an exec starts a new mm that comes through here again.
+	 */
+	set_dumpable(current->mm, SUID_DUMP_DISABLE);
 	pr_info("Deko proxy loop start pid=%d tgid=%d comm=%s task=%px current_cpu=%u monitored=%d launch_type=%u\n",
 		current->pid, current->tgid, current->comm, current,
 		raw_smp_processor_id(), current->is_monitored,
