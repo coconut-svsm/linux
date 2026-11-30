@@ -21,6 +21,7 @@
 #include <linux/cpumask.h>
 #include <linux/cpuhplock.h>
 #include <linux/delay.h>
+#include <linux/timekeeping.h>
 #include <linux/kexec.h>
 #include <linux/string.h>
 #include <linux/efi.h>
@@ -77,36 +78,11 @@ static phys_addr_t deko_ifc_policy_engine_mem = 0;
  */
 #define DEKO_MAX_POLICY_BLOB_SIZE SZ_1M
 #define SNP_VMSA_BUSY_RETRIES 8
-/*
- * A monitor Busy on a Deko launch can depend on another vCPU making progress
- * (a contended translation epoch gate, a TLB shootdown). Return to the proxy
- * loop, which re-enables interrupts and reschedules before it retries.
- */
-#define DEKO_LAUNCH_BUSY_RETRIES 64
-
-/*
- * The same holds for the Deko service calls a protected task issues around
- * its own requests: thread registration and exit reports, address-space
- * operations, executable-range transitions and task migration. Their monitor
- * Busy can wait on a sibling thread of the same address space, possibly on
- * this vCPU, or on a TLB shootdown. Retrying them here with interrupts
- * disabled and without bound can soft-lock the vCPU, so after a bounded
- * number of rounds the Busy returns to the caller, which retries with
- * interrupts restored (svsm_deko_call_busy, svsm_deko_busy_backoff).
- */
+/* Every Deko Busy must return to VMPL2 before retrying. The caller
+ * restores IRQs and CAA/migration state, then uses a wall-clock budget. */
 static bool deko_busy_returns_to_caller(u64 rax)
 {
-	switch (rax) {
-	case SVSM_EXTEND_CALL(SVSM_EXTEND_LAUNCH_APP):
-	case SVSM_EXTEND_CALL(SVSM_EXTEND_REPORT_APP):
-	case SVSM_EXTEND_CALL(SVSM_EXTEND_ASPACE_OP):
-	case SVSM_EXTEND_CALL(SVSM_EXTEND_EXEC_RANGE_READY):
-	case SVSM_EXTEND_CALL(SVSM_EXTEND_EXEC_RANGE_UNLIFT):
-	case SVSM_EXTEND_CALL(SVSM_EXTEND_TASK_MIGRATE):
-		return true;
-	default:
-		return false;
-	}
+	return (rax >> 32) == 4;
 }
 
 bool svsm_deko_call_busy(int ret, const struct svsm_call *call)
@@ -115,37 +91,30 @@ bool svsm_deko_call_busy(int ret, const struct svsm_call *call)
 	       deko_busy_returns_to_caller(call->rax);
 }
 
-/* Back off between caller-level retries of a Busy Deko service call. */
-void svsm_deko_busy_backoff(const struct svsm_call *call, unsigned long attempt)
+/* Never wait indefinitely for a monitor state another task may own.
+ * This is an availability bound, not authority to discard monitor state. */
+int svsm_deko_busy_backoff(const struct svsm_call *call, unsigned long attempt,
+			   u64 started_ns)
 {
-	unsigned long us = attempt < 1000 ? attempt : 1000;
+	u64 elapsed_ns = ktime_get_mono_fast_ns() - started_ns;
+	unsigned long us = min(attempt, 1000UL);
 
-	/*
-	 * Every caller runs in sleepable process context with interrupts
-	 * restored and no spinlock held: the proxy loop, the do_exit() and
-	 * exit-syscall reports, the memory and exec-range notifications (under
-	 * mmap_lock or mutexes only) and the clone hook. preemptible() cannot
-	 * say so here: this kernel is PREEMPT_VOLUNTARY without preempt
-	 * counting, so preemptible() is always 0 and the previous backoff never
-	 * scheduled. The monitor's Busy usually waits for another task of the
-	 * same address space, and proxies are pinned to their creator's vCPU,
-	 * so that task may need this vCPU: yield, then sleep. Interrupt context
-	 * or disabled interrupts (not expected) fall back to a bounded spin.
-	 */
-	if (!in_interrupt() && !irqs_disabled()) {
-		if (attempt < 16)
-			cond_resched();
-		else
-			usleep_range(us, 2 * us);
-	} else if (attempt < 16) {
-		cpu_relax();
-	} else {
-		udelay(us);
+	if (elapsed_ns >= 5ULL * NSEC_PER_SEC) {
+		pr_err_ratelimited("Deko SVSM Busy timeout call=0x%llx pid=%d comm=%s attempts=%lu elapsed_ns=%llu\n",
+				   call->rax, current->pid, current->comm,
+				   attempt, elapsed_ns);
+		return -ETIMEDOUT;
 	}
-	if (attempt == (1UL << 10) || attempt == (1UL << 16))
-		pr_err("SEV: Deko SVSM call 0x%llx still busy after %lu caller retries cpu=%d pid=%d comm=%s irqs_disabled=%d\n",
-		       call->rax, attempt, raw_smp_processor_id(), current->pid,
-		       current->comm, irqs_disabled() ? 1 : 0);
+	/* A non-sleepable caller must fail rather than spin with Linux blocked. */
+	if (in_interrupt() || irqs_disabled() || in_atomic())
+		return -EWOULDBLOCK;
+	/* PREEMPT_VOLUNTARY: cond_resched alone need not give this CPU away. */
+	us = max(us, 100UL);
+	usleep_range(us, 2 * us);
+	/* Scheduler delay may consume the remaining budget; do not retry then. */
+	if (ktime_get_mono_fast_ns() - started_ns >= 5ULL * NSEC_PER_SEC)
+		return -ETIMEDOUT;
+	return 0;
 }
 #define SNP_VMSA_ACK_POLL_RETRIES 10000
 #define SNP_VMSA_TOMBSTONE_RETRIES 1024
@@ -645,6 +614,7 @@ int svsm_perform_call_protocol(struct svsm_call *call)
 	bool deko_bounded_busy;
 	unsigned int busy_retries = 0;
 	unsigned long total_retries = 0;
+	u64 busy_started_ns = 0;
 	int ret;
 
 	vmsa_lifecycle = call->rax == SVSM_CORE_CALL(SVSM_CORE_CREATE_VCPU) ||
@@ -664,9 +634,9 @@ int svsm_perform_call_protocol(struct svsm_call *call)
 		ret = ghcb ? svsm_perform_ghcb_protocol(ghcb, call) :
 			     __pi_svsm_perform_msr_protocol(call);
 		/*
-		 * Preserve INCOMPLETE continuation and other callers' retry
-		 * semantics. Only lifecycle BUSY is bounded; a full VMSA ledger
-		 * cannot make CPU bringup spin with interrupts disabled forever.
+		 * Preserve INCOMPLETE continuation. Deko BUSY returns immediately;
+		 * other BUSY retries have finite count/time budgets. A full VMSA
+		 * ledger cannot make CPU bringup spin with IRQs disabled forever.
 		 */
 		if (ret == -EAGAIN && vmsa_lifecycle &&
 		    call->rax_out == SVSM_ERR_BUSY) {
@@ -677,14 +647,23 @@ int svsm_perform_call_protocol(struct svsm_call *call)
 			cpu_relax();
 		} else if (ret == -EAGAIN && deko_bounded_busy &&
 			   call->rax_out == SVSM_ERR_BUSY) {
-			/* Leave ret as -EAGAIN for the caller to retry. */
-			if (++busy_retries >= DEKO_LAUNCH_BUSY_RETRIES)
+			/* One Busy is enough: leave VMPL0, restore IRQs, let Linux run. */
+			break;
+		}
+		if (ret == -EAGAIN && call->rax_out == SVSM_ERR_BUSY) {
+			u64 now_ns = ktime_get_mono_fast_ns();
+
+			if (!busy_started_ns)
+				busy_started_ns = now_ns;
+			if (total_retries >= 1024 ||
+			    now_ns - busy_started_ns >= NSEC_PER_MSEC) {
+				ret = -EBUSY;
 				break;
-			cpu_relax();
+			}
 		}
 		/*
-		 * Other calls retry with interrupts off until the monitor stops
-		 * returning busy. Name a call that never does.
+		 * Log long continuation sequences. BUSY has already been bounded
+		 * above; INCOMPLETE retains its protocol continuation semantics.
 		 */
 		if (ret == -EAGAIN && (++total_retries == (1UL << 12) || total_retries == (1UL << 20))) {
 			if (sev_cfg.ghcbs_initialized)
@@ -1489,6 +1468,8 @@ int svsm_deko_load_policy(u32 domain_id, const void *buf, u64 len)
 
 	local_irq_restore(flags);
 	free_pages_exact(policy_buf, len);
+	if (!ret)
+		deko_heap_donate_policy_loaded();
 	return ret;
 }
 EXPORT_SYMBOL_GPL(svsm_deko_load_policy);
@@ -2000,6 +1981,7 @@ static enum es_result __svsm_deko_new_app_req(struct task_struct *task,
 	bool creation = report_kind != DEKO_REPORT_APP_LIFECYCLE;
 	bool data_pins_ready = false;
 	unsigned long busy_attempts = 0;
+	u64 busy_started_ns = 0;
 	unsigned long flags;
 	int call_ret;
 
@@ -2116,6 +2098,7 @@ static enum es_result __svsm_deko_new_app_req(struct task_struct *task,
 		creation ? 1 : 0);
 	log_report_app_cpu_tss_sp2(task, tmp);
 
+	busy_started_ns = ktime_get_mono_fast_ns();
 retry_busy:
 	local_irq_save(flags);
 
@@ -2155,8 +2138,15 @@ retry_busy:
 		 * the CAA buffer is per CPU, so the request is copied again.
 		 */
 		local_irq_restore(flags);
-		svsm_deko_busy_backoff(&call, ++busy_attempts);
-		goto retry_busy;
+		call_ret = svsm_deko_busy_backoff(&call, ++busy_attempts,
+						busy_started_ns);
+		if (!call_ret)
+			goto retry_busy;
+		/* Do not reread a per-CPU CAA after sleeping/migration. */
+		pr_err("report_app Busy aborted pid=%d kind=%llu err=%d\n",
+		       task->pid, report_kind, call_ret);
+		ret = ES_UNSUPPORTED;
+		goto out_free;
 	}
 	memcpy(tmp, req, sizeof(*tmp));
 

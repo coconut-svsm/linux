@@ -830,7 +830,8 @@ extern struct svsm_ca *svsm_get_caa(void);
 extern u64 svsm_get_caa_pa(void);
 extern int svsm_perform_call_protocol(struct svsm_call *call);
 bool svsm_deko_call_busy(int ret, const struct svsm_call *call);
-void svsm_deko_busy_backoff(const struct svsm_call *call, unsigned long attempt);
+int svsm_deko_busy_backoff(const struct svsm_call *call, unsigned long attempt,
+			   u64 started_ns);
 extern int svsm_perform_msr_protocol(struct svsm_call *call);
 extern void deko_proxy_loop(struct callback_head *work);
 extern phys_addr_t get_anything_pa(void *vaddr);
@@ -866,6 +867,18 @@ extern phys_addr_t get_anything_pa(void *vaddr);
 #define SVSM_EXTEND_EXEC_RANGE_READY 13
 #define SVSM_EXTEND_EXEC_RANGE_UNLIFT 14
 #define SVSM_EXTEND_BENCH_PROBES 15
+/*
+ * Donate one 2 MiB chunk to the Deko monitor heap: RCX = GPA of a page with
+ * 512 PFNs, RDX = chunk GPA, R8 = 512.  Out: RCX = 1 once VMPL0 may own the
+ * chunk (never reuse it), RDX = usable donated regions, R8 = still low.
+ */
+#define SVSM_EXTEND_HEAP_DONATE 19
+/*
+ * VMPL0 sets this byte of the calling area (svsm_ca.rsvd1[1], offset 3) on
+ * every serviced call while it wants another heap chunk.
+ */
+#define DEKO_CAA_HEAP_LOW_RSVD_IDX 1
+void deko_heap_donate_policy_loaded(void);
 
 #ifdef CONFIG_AMD_MEM_ENCRYPT
 

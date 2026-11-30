@@ -157,6 +157,10 @@ static void deko_dequeue_signal_for_engine(void)
 #include <linux/uaccess.h>
 #include <linux/syscalls.h>
 #include <linux/vmalloc.h>
+#include <linux/moduleparam.h>
+#include <linux/set_memory.h>
+#include <linux/workqueue.h>
+#include <asm/tlbflush.h>
 #include <asm-generic/mman-common.h>
 #include <asm/mem_encrypt.h>
 #include <asm/processor.h>
@@ -584,6 +588,8 @@ static int deko_refresh_launch_app_context(struct svsm_call *call,
 	return 0;
 }
 
+static void deko_heap_donate_kick(void);
+
 static int deko_svsm_call_once(struct svsm_call *call,
 			       int (*prepare)(struct svsm_call *,
 					      struct svsm_ca *, void *),
@@ -591,6 +597,7 @@ static int deko_svsm_call_once(struct svsm_call *call,
 {
 	struct svsm_ca *caa;
 	unsigned long flags;
+	bool heap_low = false;
 	int ret;
 
 	migrate_disable();
@@ -615,11 +622,16 @@ static int deko_svsm_call_once(struct svsm_call *call,
 	}
 
 	ret = svsm_perform_call_protocol(call);
+	/* VMPL0 refreshed this byte while it serviced the call. */
+	heap_low = READ_ONCE(caa->rsvd1[DEKO_CAA_HEAP_LOW_RSVD_IDX]) != 0;
 
 out:
 	local_unlock_irqrestore(&deko_svsm_caa_lock, flags);
 out_migrate:
 	migrate_enable();
+
+	if (unlikely(heap_low))
+		deko_heap_donate_kick();
 
 	return ret;
 }
@@ -636,6 +648,7 @@ static int deko_svsm_call_locked(struct svsm_call *call,
 				 void *arg)
 {
 	unsigned long attempt = 0;
+	u64 started_ns = ktime_get_mono_fast_ns();
 	int ret;
 
 	for (;;) {
@@ -643,9 +656,406 @@ static int deko_svsm_call_locked(struct svsm_call *call,
 		if (!svsm_deko_call_busy(ret, call) ||
 		    call->rax == SVSM_EXTEND_CALL(SVSM_EXTEND_LAUNCH_APP))
 			return ret;
-		svsm_deko_busy_backoff(call, ++attempt);
+		ret = svsm_deko_busy_backoff(call, ++attempt, started_ns);
+		if (ret)
+			return ret;
 	}
 }
+
+/*
+ * Monitor heap donation.
+ *
+ * VMPL0 keeps a modest static heap.  When its donated template memory runs
+ * low it sets the heap-low byte of the calling area; the next Deko call
+ * notices it and queues a worker that donates 2 MiB chunks of RAM through
+ * SVSM_EXTEND_HEAP_DONATE.  A chunk that VMPL0 may own (RCX out = 1) is
+ * permanently reserved: it stays allocated, out of the direct map, and is
+ * never freed or reused, even if the call reported an error.  Refusing to
+ * donate only makes later warm-reset commits fail (availability).
+ */
+#define DEKO_HEAP_DONATE_ORDER 9
+#define DEKO_HEAP_DONATE_FRAMES (1U << DEKO_HEAP_DONATE_ORDER)
+
+/*
+ * Parameters live under /sys/module/deko_heap/: this file's own module name
+ * ("deko") must stay free for the loadable deko.ko.
+ */
+#undef MODULE_PARAM_PREFIX
+#define MODULE_PARAM_PREFIX "deko_heap."
+
+static bool deko_heap_donate_enabled = true;
+module_param_named(heap_donate, deko_heap_donate_enabled, bool, 0644);
+static unsigned int deko_heap_donate_max_mb = 1024;
+module_param_named(heap_donate_max_mb, deko_heap_donate_max_mb, uint, 0644);
+static unsigned int deko_heap_donate_batch = 16;
+module_param_named(heap_donate_batch, deko_heap_donate_batch, uint, 0644);
+/* Statistics (read-only): chunks VMPL0 accepted, and chunks it holds unused. */
+static unsigned int deko_heap_donated_chunks;
+module_param_named(heap_donated_chunks, deko_heap_donated_chunks, uint, 0444);
+static unsigned int deko_heap_quarantined_chunks;
+module_param_named(heap_quarantined_chunks, deko_heap_quarantined_chunks, uint, 0444);
+static unsigned int deko_heap_refused_chunks;
+module_param_named(heap_refused_chunks, deko_heap_refused_chunks, uint, 0444);
+static unsigned int deko_heap_transient_retries;
+module_param_named(heap_transient_retries, deko_heap_transient_retries, uint, 0444);
+
+static DEFINE_MUTEX(deko_heap_donate_lock);
+static unsigned long deko_heap_donate_pending;
+static unsigned long deko_heap_donate_backoff_until;
+static phys_addr_t deko_heap_first_donated;
+
+struct deko_heap_donate_args {
+	phys_addr_t list_pa;
+	phys_addr_t chunk_pa;
+	u64 entries;
+};
+
+static int deko_prepare_heap_donate_call(struct svsm_call *call,
+					 struct svsm_ca *caa, void *arg)
+{
+	struct deko_heap_donate_args *args = arg;
+
+	call->rax = SVSM_EXTEND_CALL(SVSM_EXTEND_HEAP_DONATE);
+	call->rcx = args->list_pa;
+	call->rdx = args->chunk_pa;
+	call->r8 = args->entries;
+	return 0;
+}
+
+/* Issue one donation call for an already prepared list page. */
+static int deko_heap_donate_call(struct page *list_page, phys_addr_t chunk_pa,
+				 u64 entries, struct svsm_call *call)
+{
+	struct deko_heap_donate_args args = {
+		.list_pa = page_to_phys(list_page),
+		.chunk_pa = chunk_pa,
+		.entries = entries,
+	};
+
+	memset(call, 0, sizeof(*call));
+	return deko_svsm_call_locked(call, deko_prepare_heap_donate_call, &args);
+}
+
+static struct page *deko_heap_alloc_chunk(void)
+{
+	struct page *chunk;
+
+	chunk = alloc_pages(GFP_KERNEL | __GFP_NOWARN | __GFP_NORETRY,
+			    DEKO_HEAP_DONATE_ORDER);
+	if (!chunk)
+		return NULL;
+	/* Keep the kernel off the chunk before VMPL0 revokes VMPL2 access. */
+	if (set_direct_map_valid_noflush(chunk, DEKO_HEAP_DONATE_FRAMES, false)) {
+		__free_pages(chunk, DEKO_HEAP_DONATE_ORDER);
+		return NULL;
+	}
+	flush_tlb_kernel_range((unsigned long)page_address(chunk),
+			       (unsigned long)page_address(chunk) + SZ_2M);
+	return chunk;
+}
+
+static void deko_heap_give_back_chunk(struct page *chunk)
+{
+	set_direct_map_valid_noflush(chunk, DEKO_HEAP_DONATE_FRAMES, true);
+	__free_pages(chunk, DEKO_HEAP_DONATE_ORDER);
+}
+
+static void deko_heap_keep_chunk(struct page *chunk)
+{
+	unsigned int i;
+
+	for (i = 0; i < DEKO_HEAP_DONATE_FRAMES; i++)
+		SetPageReserved(chunk + i);
+}
+
+static void deko_heap_fill_list(struct page *list_page, unsigned long first_pfn)
+{
+	u64 *list = page_address(list_page);
+	unsigned int i;
+
+	for (i = 0; i < DEKO_HEAP_DONATE_FRAMES; i++)
+		list[i] = first_pfn + i;
+}
+
+/* Donate one freshly allocated chunk.  0 on success. */
+static int deko_heap_donate_one(struct page *list_page, bool *still_low)
+{
+	struct svsm_call call;
+	struct page *chunk;
+	unsigned int tries;
+	int ret;
+
+	chunk = deko_heap_alloc_chunk();
+	if (!chunk)
+		return -ENOMEM;
+	deko_heap_fill_list(list_page, page_to_pfn(chunk));
+	for (tries = 0;; tries++) {
+		ret = deko_heap_donate_call(list_page, page_to_phys(chunk),
+					    DEKO_HEAP_DONATE_FRAMES, &call);
+		/*
+		 * RDX = 1 on a refusal is transient: another context holds the
+		 * translation epoch or is relocking.  Retry for up to ~2 s.
+		 */
+		if (!ret || call.rcx_out || call.rdx_out != 1 || tries >= 400)
+			break;
+		usleep_range(4000, 6000);
+	}
+	deko_heap_transient_retries += tries;
+	*still_low = call.r8_out != 0;
+	if (call.rcx_out) {
+		deko_heap_keep_chunk(chunk);
+		if (!ret) {
+			deko_heap_donated_chunks++;
+			if (!deko_heap_first_donated)
+				deko_heap_first_donated = page_to_phys(chunk);
+		} else {
+			deko_heap_quarantined_chunks++;
+		}
+		return ret;
+	}
+	deko_heap_refused_chunks++;
+	deko_heap_give_back_chunk(chunk);
+	return ret ? ret : -EIO;
+}
+
+static void deko_heap_donate_workfn(struct work_struct *work)
+{
+	unsigned int done = 0, limit;
+	struct page *list_page;
+	bool still_low = true;
+	int ret = 0;
+
+	list_page = alloc_page(GFP_KERNEL);
+	if (!list_page)
+		goto out;
+	mutex_lock(&deko_heap_donate_lock);
+	/*
+	 * Probe first: a call without entries changes nothing and reports
+	 * whether VMPL0 still wants memory, so a kick never donates blindly.
+	 */
+	{
+		struct svsm_call probe;
+
+		deko_heap_donate_call(list_page, 0, 0, &probe);
+		still_low = probe.r8_out != 0;
+	}
+	limit = READ_ONCE(deko_heap_donate_max_mb) / 2;
+	while (still_low && done < READ_ONCE(deko_heap_donate_batch) &&
+	       deko_heap_donated_chunks + deko_heap_quarantined_chunks < limit) {
+		ret = deko_heap_donate_one(list_page, &still_low);
+		if (ret)
+			break;
+		done++;
+	}
+	if (done || ret)
+		pr_info("deko heap: donated %u chunk(s) to VMPL0 (total %u = %u MiB, quarantined %u, refused %u, transient retries %u) still_low=%d ret=%d\n",
+			done, deko_heap_donated_chunks,
+			deko_heap_donated_chunks * 2,
+			deko_heap_quarantined_chunks, deko_heap_refused_chunks,
+			deko_heap_transient_retries, still_low, ret);
+	mutex_unlock(&deko_heap_donate_lock);
+	__free_page(list_page);
+	if (ret)
+		WRITE_ONCE(deko_heap_donate_backoff_until, jiffies + HZ);
+out:
+	clear_bit(0, &deko_heap_donate_pending);
+}
+
+static DECLARE_WORK(deko_heap_donate_work, deko_heap_donate_workfn);
+
+static void deko_heap_donate_kick(void);
+
+/*
+ * A newly loaded policy may admit warm-reset functions; VMPL0 then wants
+ * template memory before the first one commits.  The worker's probe decides.
+ */
+void deko_heap_donate_policy_loaded(void)
+{
+	deko_heap_donate_kick();
+}
+
+static void deko_heap_donate_kick(void)
+{
+	if (!READ_ONCE(deko_heap_donate_enabled))
+		return;
+	if (time_before(jiffies, READ_ONCE(deko_heap_donate_backoff_until)))
+		return;
+	if (test_and_set_bit(0, &deko_heap_donate_pending))
+		return;
+	queue_work(system_unbound_wq, &deko_heap_donate_work);
+}
+
+/*
+ * Test hook (root only): write one of
+ *   one            donate a fresh chunk now
+ *   dup            a fresh chunk whose list repeats frame 0
+ *   outside        a fresh chunk whose list names a frame past the chunk
+ *   again          the first chunk VMPL0 accepted, a second time
+ *   nonram         the 2 MiB MMIO range at 0xfec00000 (no guest RAM)
+ *   caa            the chunk holding this CPU's calling area
+ *   app            the chunk holding a pinned protected data page
+ *   gpa:<hex>      the chunk holding this guest-physical address
+ *   pidva:<pid>:<hex>  the chunk holding the frame mapped at a user address
+ * Each line reports the call result; a refusal must leave taken=0.
+ */
+static int deko_heap_donate_test_chunk(const char *mode, phys_addr_t chunk_pa,
+				       struct page *list_page)
+{
+	struct svsm_call call;
+	int ret;
+
+	deko_heap_fill_list(list_page, PHYS_PFN(chunk_pa));
+	ret = deko_heap_donate_call(list_page, chunk_pa, DEKO_HEAP_DONATE_FRAMES,
+				    &call);
+	pr_info("deko heap test %s: chunk=%pa ret=%d rax_out=%#llx taken=%llu regions=%llu still_low=%llu\n",
+		mode, &chunk_pa, ret, call.rax_out, call.rcx_out, call.rdx_out,
+		call.r8_out);
+	return ret;
+}
+
+static int deko_heap_donate_test_set(const char *val,
+				     const struct kernel_param *kp)
+{
+	char mode[64];
+	struct page *list_page, *chunk = NULL;
+	struct svsm_call call;
+	phys_addr_t chunk_pa = 0;
+	bool unknown = false;
+	int ret = 0;
+	u64 *list;
+
+	strscpy(mode, val, sizeof(mode));
+	strim(mode);
+	list_page = alloc_page(GFP_KERNEL);
+	if (!list_page)
+		return -ENOMEM;
+	mutex_lock(&deko_heap_donate_lock);
+	if (!strcmp(mode, "one")) {
+		bool still_low;
+
+		ret = deko_heap_donate_one(list_page, &still_low);
+		pr_info("deko heap test one: ret=%d donated=%u still_low=%d\n",
+			ret, deko_heap_donated_chunks, still_low);
+	} else if (!strcmp(mode, "dup") || !strcmp(mode, "outside")) {
+		chunk = deko_heap_alloc_chunk();
+		if (!chunk) {
+			ret = -ENOMEM;
+			goto out;
+		}
+		chunk_pa = page_to_phys(chunk);
+		deko_heap_fill_list(list_page, page_to_pfn(chunk));
+		list = page_address(list_page);
+		if (!strcmp(mode, "dup"))
+			list[1] = list[0];
+		else
+			list[5] = page_to_pfn(chunk) + DEKO_HEAP_DONATE_FRAMES + 5;
+		ret = deko_heap_donate_call(list_page, chunk_pa,
+					    DEKO_HEAP_DONATE_FRAMES, &call);
+		pr_info("deko heap test %s: chunk=%pa ret=%d rax_out=%#llx taken=%llu regions=%llu still_low=%llu\n",
+			mode, &chunk_pa, ret, call.rax_out, call.rcx_out,
+			call.rdx_out, call.r8_out);
+		if (call.rcx_out)
+			deko_heap_keep_chunk(chunk);
+		else
+			deko_heap_give_back_chunk(chunk);
+	} else if (!strcmp(mode, "again")) {
+		if (!deko_heap_first_donated) {
+			ret = -ENOENT;
+			goto out;
+		}
+		ret = deko_heap_donate_test_chunk(mode, deko_heap_first_donated,
+						  list_page);
+	} else if (!strcmp(mode, "nonram")) {
+		ret = deko_heap_donate_test_chunk(mode, 0xfec00000ULL, list_page);
+	} else if (!strcmp(mode, "caa")) {
+		chunk_pa = svsm_get_caa_pa() & ~((phys_addr_t)SZ_2M - 1);
+		ret = deko_heap_donate_test_chunk(mode, chunk_pa, list_page);
+	} else if (!strcmp(mode, "app")) {
+		struct deko_data_pin_entry *pin;
+		phys_addr_t app_pa = 0;
+
+		/*
+		 * A pinned private data page of a protected process: VMPL0's
+		 * protected-memory ledger owns that frame.
+		 */
+		mutex_lock(&deko_data_pin_lock);
+		pin = list_first_entry_or_null(&deko_data_pin_list,
+					       struct deko_data_pin_entry, node);
+		if (pin && pin->page)
+			app_pa = page_to_phys(pin->page);
+		mutex_unlock(&deko_data_pin_lock);
+		if (!app_pa) {
+			ret = -ENOENT;
+			goto out;
+		}
+		pr_info("deko heap test app: protected data frame %pa\n", &app_pa);
+		ret = deko_heap_donate_test_chunk(mode,
+			app_pa & ~((phys_addr_t)SZ_2M - 1), list_page);
+	} else if (!strncmp(mode, "gpa:", 4)) {
+		u64 gpa;
+
+		ret = kstrtoull(mode + 4, 16, &gpa);
+		if (!ret)
+			ret = deko_heap_donate_test_chunk(mode,
+				gpa & ~((u64)SZ_2M - 1), list_page);
+	} else if (!strncmp(mode, "pidva:", 6)) {
+		char *sep = strchr(mode + 6, ':');
+		struct task_struct *task;
+		struct mm_struct *mm;
+		unsigned long va;
+		bool anon = false;
+		u64 gpa = 0;
+		int pid;
+
+		if (!sep) {
+			ret = -EINVAL;
+			goto out;
+		}
+		*sep = '\0';
+		ret = kstrtoint(mode + 6, 10, &pid);
+		if (!ret)
+			ret = kstrtoul(sep + 1, 16, &va);
+		if (ret)
+			goto out;
+		task = find_get_task_by_vpid(pid);
+		if (!task) {
+			ret = -ESRCH;
+			goto out;
+		}
+		mm = get_task_mm(task);
+		put_task_struct(task);
+		if (!mm) {
+			ret = -ESRCH;
+			goto out;
+		}
+		/* The lookup takes the mmap lock itself. */
+		if (!deko_lookup_user_page_state(mm, va, &gpa, &anon))
+			gpa = 0;
+		mmput(mm);
+		if (!gpa) {
+			ret = -EFAULT;
+			goto out;
+		}
+		pr_info("deko heap test pidva: pid=%d va=%#lx gpa=%#llx\n", pid,
+			va, gpa);
+		ret = deko_heap_donate_test_chunk("pidva",
+			gpa & ~((u64)SZ_2M - 1), list_page);
+	} else {
+		unknown = true;
+	}
+out:
+	mutex_unlock(&deko_heap_donate_lock);
+	__free_page(list_page);
+	if (ret && !unknown)
+		pr_info("deko heap test %s: result %d\n", mode, ret);
+	/* The result is in the log; only an unknown mode fails the write. */
+	return unknown ? -EINVAL : 0;
+}
+
+static const struct kernel_param_ops deko_heap_donate_test_ops = {
+	.set = deko_heap_donate_test_set,
+};
+module_param_cb(heap_donate_test, &deko_heap_donate_test_ops, NULL, 0200);
 
 static int deko_prepare_exec_range_ready_call(struct svsm_call *call,
 					     struct svsm_ca *caa, void *arg)
@@ -1856,7 +2266,9 @@ static void deko_free_hidden_user_alias(unsigned long alias_addr,
 /*
  * Exactly the calls for which VMPL0 opens the protected mm's frozen tree
  * (memory/process lifecycle and MM control); every other forwarded call runs
- * on the service mm.
+ * on the service mm. arch_prctl is not among them: VMPL1 forwards only
+ * ARCH_SET/GET_FS/GS and ARCH_DEKO_ASPACE_OP with staged alias pointers,
+ * none of which changes a mapping, so the tree stays frozen across it.
  */
 static bool deko_syscall_needs_real_mm(unsigned long nr)
 {
@@ -1874,7 +2286,6 @@ static bool deko_syscall_needs_real_mm(unsigned long nr)
 	case __NR_exit_group:
 	case __NR_madvise:
 	case __NR_prctl:
-	case __NR_arch_prctl:
 		return true;
 	default:
 		return false;
@@ -6803,6 +7214,8 @@ void deko_proxy_loop(struct callback_head *work)
 	struct svsm_call call = { 0 };
 	struct pt_regs *regs = task_pt_regs(current);
 	unsigned long long iteration = 0;
+	u64 busy_started_ns = 0;
+	unsigned long busy_attempts = 0;
 	u64 launch_identity = ((u64)(u32)current->tgid << 32) |
 			      (u32)current->pid;
 	struct deko_shared_buf *buf = NULL;
@@ -6959,7 +7372,12 @@ void deko_proxy_loop(struct callback_head *work)
 			migrate_enable();
 			iteration_cpu_pinned = false;
 
-			cond_resched();
+			if (!busy_started_ns)
+				busy_started_ns = ktime_get_mono_fast_ns();
+			errno = svsm_deko_busy_backoff(&call, ++busy_attempts,
+						       busy_started_ns);
+			if (errno)
+				goto err_loop;
 			continue;
 		}
 		if (unlikely(errno < 0)) {
@@ -6984,7 +7402,12 @@ void deko_proxy_loop(struct callback_head *work)
 		if (errno == -EAGAIN) {
 			migrate_enable();
 			iteration_cpu_pinned = false;
-			cond_resched();
+			if (!busy_started_ns)
+				busy_started_ns = ktime_get_mono_fast_ns();
+			errno = svsm_deko_busy_backoff(&call, ++busy_attempts,
+						       busy_started_ns);
+			if (errno)
+				goto err_loop;
 			continue;
 		}
 		if (unlikely(errno < 0)) {
@@ -6998,6 +7421,8 @@ void deko_proxy_loop(struct callback_head *work)
 			goto err_loop;
 		}
 
+		busy_started_ns = 0;
+		busy_attempts = 0;
 		errno = deko_finalize_launch_round(
 			&call, &migration, &checkpoint, adopting, launch_cpu);
 		migrate_enable();
