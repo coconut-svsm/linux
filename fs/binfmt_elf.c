@@ -119,15 +119,16 @@ static unsigned long deko_elf_exec_span_addr(unsigned long len,
 {
 	unsigned long span_base =
 		READ_ONCE(current->mm->deko_exec_span_base);
+	/* The interpreter, like the main image, stays in the first GiB (S5). */
 	struct vm_unmapped_area_info info = {
 		.length = ELF_PAGEALIGN(len),
 		.low_limit = span_base,
-		.high_limit = span_base + DEKO_EXEC_SPAN_SIZE,
+		.high_limit = span_base + DEKO_EXEC_SPAN_ASLR_SIZE,
 	};
 	unsigned long addr;
 
-	if (!info.length || info.length > DEKO_EXEC_SPAN_SIZE ||
-	    alignment > DEKO_EXEC_SPAN_SIZE)
+	if (!info.length || info.length > DEKO_EXEC_SPAN_ASLR_SIZE ||
+	    alignment > DEKO_EXEC_SPAN_ASLR_SIZE)
 		return -ENOMEM;
 	if (alignment)
 		info.align_mask = alignment - 1;
@@ -1163,15 +1164,31 @@ out_free_interp:
 			alignment = maximum_alignment(elf_phdata,
 						      elf_ex->e_phnum);
 			span_base = READ_ONCE(current->mm->deko_exec_span_base);
+			total_size = ELF_PAGEALIGN(total_size);
+			/*
+			 * VMPL0 accepts the image and its non-executable
+			 * companions only inside the span's first GiB (the first
+			 * PDPT entry). Randomize within the room the whole image
+			 * leaves there, not across the full GiB: a bias near the
+			 * end used to push .data/.bss past the boundary, and the
+			 * launch was refused (p20, S5).
+			 */
+			if (total_size > DEKO_EXEC_SPAN_ASLR_SIZE) {
+				retval = -ENOMEM;
+				goto out_free_dentry;
+			}
 			load_bias = span_base;
 			if (current->flags & PF_RANDOMIZE)
-				load_bias += arch_mmap_rnd() &
-					     (DEKO_EXEC_SPAN_ASLR_SIZE - 1);
+				load_bias += (arch_mmap_rnd() &
+					      (DEKO_EXEC_SPAN_ASLR_SIZE - 1)) %
+					     (DEKO_EXEC_SPAN_ASLR_SIZE - total_size +
+					      PAGE_SIZE);
 			if (alignment)
 				load_bias &= ~(alignment - 1);
-			total_size = ELF_PAGEALIGN(total_size);
-			if (!deko_range_within_exec_span(span_base, load_bias,
-							 total_size)) {
+			load_bias &= PAGE_MASK;
+			if (load_bias < span_base ||
+			    load_bias - span_base >
+				    DEKO_EXEC_SPAN_ASLR_SIZE - total_size) {
 				retval = -ENOMEM;
 				goto out_free_dentry;
 			}

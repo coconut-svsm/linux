@@ -22,6 +22,11 @@
 #include <linux/file.h>
 #include <linux/futex.h>
 #include <linux/sched/coredump.h>
+#include <linux/sched/mm.h>
+#include <linux/sched/signal.h>
+
+/* VMPL0: this thread was retired by its context's warm reset (p20, S3). */
+#define SVSM_ERR_DEKO_RETIRED 0x80000009
 
 /* Deko engine-emulated futex pseudo-operations (see deko_futex_proxy()). */
 static void deko_futex_forget_current(void);
@@ -3688,6 +3693,33 @@ static int exit_lifecycle_handler(struct mm_struct *mm, unsigned long ax)
 	return 0;
 }
 
+/*
+ * p20 (S4): an address space whose monitored exit VMPL0 did not acknowledge
+ * stays allocated for good. VMPL0 still records its translation tree and
+ * protected frames; were exit_mmap() to free the page tables (data pins are
+ * already retained there), Linux would hand those frames to new address
+ * spaces while the monitor still attributes them to this one. One extra
+ * mm_users reference per such mm keeps exit_mmap() from ever running for it.
+ * This only withholds memory from Linux (a leak until reboot); it never
+ * releases anything the monitor holds.
+ */
+static DEFINE_XARRAY(deko_retained_mms);
+
+static void deko_retain_unacked_mm(struct mm_struct *mm)
+{
+	int err;
+
+	if (!mm)
+		return;
+	err = xa_insert(&deko_retained_mms, (unsigned long)mm, mm, GFP_KERNEL);
+	if (err == -EBUSY)
+		return;
+	mmget(mm);
+	pr_err("Deko: retaining address space of pid=%d tgid=%d comm=%s: exit not acknowledged by the monitor; its page tables and pages stay allocated%s\n",
+	       current->pid, current->tgid, current->comm,
+	       err ? " (untracked)" : "");
+}
+
 void deko_task_exit(void)
 {
 	int ret;
@@ -3705,9 +3737,12 @@ void deko_task_exit(void)
 	 * hint; the monitor validates the pid and owns all actual reclamation.
 	 */
 	ret = exit_lifecycle_handler(current->mm, 0);
-	if (ret < 0)
+	if (ret < 0) {
 		pr_warn("final task-exit report failed pid=%d tgid=%d comm=%s ret=%d\n",
 			current->pid, current->tgid, current->comm, ret);
+		/* The last report this task makes: keep its mm out of Linux's hands. */
+		deko_retain_unacked_mm(current->mm);
+	}
 }
 EXPORT_SYMBOL_GPL(deko_task_exit);
 
@@ -7582,6 +7617,21 @@ err_pin:
 
 	if (!exit_reported)
 		exit_lifecycle_handler(current->mm, errno);
+	/*
+	 * p20 (S3): only a thread retired by its context's warm reset
+	 * (SVSM_ERR_DEKO_RETIRED), or one already taken down by a group exit or
+	 * a fatal signal, leaves alone. Any other abnormal end -- a refused
+	 * launch, an unrecoverable service error -- would strand sibling
+	 * threads that wait on this one forever: fail closed for the group.
+	 */
+	if (call.rax_out != SVSM_ERR_DEKO_RETIRED &&
+	    !fatal_signal_pending(current) &&
+	    !(current->signal->flags & SIGNAL_GROUP_EXIT)) {
+		pr_err("Deko proxy refused pid=%d tgid=%d comm=%s rax_out=0x%llx errno=%d: ending its thread group\n",
+		       current->pid, current->tgid, current->comm,
+		       call.rax_out, errno);
+		do_group_exit(SIGKILL);
+	}
 	do_exit(errno);
 }
 
