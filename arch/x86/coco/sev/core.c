@@ -91,15 +91,31 @@ bool svsm_deko_call_busy(int ret, const struct svsm_call *call)
 	       deko_busy_returns_to_caller(call->rax);
 }
 
+/* Launch contention scales with the number of protected siblings. Keep the
+ * production five-second default; large regression bursts may opt into a
+ * bounded longer scheduling budget. This never authorizes a Busy entry. */
+static unsigned int deko_launch_busy_timeout_ms __ro_after_init = 5000;
+static int __init deko_launch_busy_timeout_setup(char *str)
+{
+    unsigned int value;
+    if (!str || kstrtouint(str, 0, &value) || value < 5000 || value > 120000)
+        return -EINVAL;
+    deko_launch_busy_timeout_ms = value;
+    return 0;
+}
+early_param("deko_launch_busy_timeout_ms", deko_launch_busy_timeout_setup);
+
 /* Never wait indefinitely for a monitor state another task may own.
  * This is an availability bound, not authority to discard monitor state. */
 int svsm_deko_busy_backoff(const struct svsm_call *call, unsigned long attempt,
 			   u64 started_ns)
 {
-	u64 elapsed_ns = ktime_get_mono_fast_ns() - started_ns;
+	u64 budget_ns = call->rax == SVSM_EXTEND_CALL(SVSM_EXTEND_LAUNCH_APP) ?
+        (u64)deko_launch_busy_timeout_ms * NSEC_PER_MSEC : 5ULL * NSEC_PER_SEC;
+    u64 elapsed_ns = ktime_get_mono_fast_ns() - started_ns;
 	unsigned long us = min(attempt, 1000UL);
 
-	if (elapsed_ns >= 5ULL * NSEC_PER_SEC) {
+	if (elapsed_ns >= budget_ns) {
 		pr_err_ratelimited("Deko SVSM Busy timeout call=0x%llx pid=%d comm=%s attempts=%lu elapsed_ns=%llu\n",
 				   call->rax, current->pid, current->comm,
 				   attempt, elapsed_ns);
@@ -112,7 +128,7 @@ int svsm_deko_busy_backoff(const struct svsm_call *call, unsigned long attempt,
 	us = max(us, 100UL);
 	usleep_range(us, 2 * us);
 	/* Scheduler delay may consume the remaining budget; do not retry then. */
-	if (ktime_get_mono_fast_ns() - started_ns >= 5ULL * NSEC_PER_SEC)
+	if (ktime_get_mono_fast_ns() - started_ns >= budget_ns)
 		return -ETIMEDOUT;
 	return 0;
 }
@@ -2009,6 +2025,14 @@ static enum es_result __svsm_deko_new_app_req(struct task_struct *task,
 		(unsigned long)__per_cpu_start;
 	tmp->app_type = ty;
 	tmp->transport_alias = transport_alias;
+	/* Same-mm FORK_CREATE input: select the captured clone by child SP.
+	 * VMPL0 treats this as an untrusted selector and overwrites the field
+	 * with the allocated VMPL1 stack on success. Keep FS/TLS untouched.
+	 * Older monitors ignore this input and write the same output field.
+	 */
+	if (task != current && task->mm == current->mm &&
+	    report_kind == DEKO_REPORT_APP_FORK_CREATE)
+		tmp->kernel_vmpl1_rsp = task_pt_regs(task)->sp;
 
 	strscpy(tmp->comm, task->comm, sizeof(tmp->comm));
 	if (launch_identity && launch_identity[0])

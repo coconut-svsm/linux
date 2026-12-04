@@ -10686,6 +10686,22 @@ static bool __sched_mm_cid_exit(struct task_struct *t)
 {
 	struct mm_struct *mm = t->mm;
 
+	/*
+	 * A mode change can leave current's CID in transit until its next
+	 * context switch. Exit (including a temporary service-mm switch) can
+	 * arrive before that switch. Complete the same ownership transfer as
+	 * the scheduler before removing the user: otherwise remove_user() can
+	 * drop the task CID while pcp->cid still contains MM_CID_TRANSIT, and
+	 * a subsequent CPU-to-task mode change uses that flag as a bitmap index.
+	 * The caller holds mm_cid.lock with IRQs disabled; the mode is stable.
+	 * A failed-fork cleanup for a non-current task must not touch this CPU's
+	 * CID on behalf of that task.
+	 */
+	if (t == current) {
+		mm_cid_schedout(t);
+		mm_cid_schedin(t);
+	}
+
 	if (!sched_mm_cid_remove_user(t))
 		return false;
 	/*
