@@ -6854,6 +6854,9 @@ static int deko_prefault_lift_exec_user_range(struct mm_struct *mm,
 	return 0;
 }
 
+/* Prefault continuation discriminator; not an architectural PF error bit. */
+#define DEKO_PF_USER_BUFFER BIT_ULL(63)
+
 static int deko_handle_page_fault_service(struct deko_shared_buf *buf)
 {
 	struct deko_page_fault_frame *frame;
@@ -6869,6 +6872,7 @@ static int deko_handle_page_fault_service(struct deko_shared_buf *buf)
 	unsigned long fault_around_pages = 0;
 	bool anon_exclusive = false;
 	bool unshare_exec = false;
+	bool user_buffer;
 	u64 started_ns;
 	int ret;
 
@@ -6879,6 +6883,7 @@ static int deko_handle_page_fault_service(struct deko_shared_buf *buf)
 	frame = &buf->page_fault;
 	req = &frame->req;
 	resp = &frame->resp;
+	user_buffer = req->error_code & DEKO_PF_USER_BUFFER;
 
 	resp->version = DEKO_PAGE_FAULT_RESP_VERSION_V1;
 	resp->resp_size = sizeof(*resp);
@@ -6929,6 +6934,29 @@ static int deko_handle_page_fault_service(struct deko_shared_buf *buf)
 			req->pid, current->pid,
 			(unsigned long long)req->fault_va);
 
+	if (user_buffer) {
+		struct vm_area_struct *vma;
+		unsigned long needed = (req->access & DEKO_PF_ACCESS_WRITE) ?
+			VM_WRITE : VM_READ;
+
+		/* Only a page/access pair; never a syscall buffer or register set. */
+		if (req->rip || req->rsp || req->fault_va != req->page_va ||
+		    (req->page_va & ~PAGE_MASK) ||
+		    !(req->access & DEKO_PF_ACCESS_USER) ||
+		    (req->access & (DEKO_PF_ACCESS_INSTR | DEKO_PF_ACCESS_RSVD))) {
+			ret = -EFAULT;
+			goto out_response;
+		}
+		mmap_read_lock(mm);
+		vma = find_vma(mm, req->page_va);
+		ret = (!vma || !(vma->vm_flags & needed) ||
+		       (req->page_va < vma->vm_start &&
+			!(vma->vm_flags & VM_GROWSDOWN))) ? -EFAULT : 0;
+		mmap_read_unlock(mm);
+		if (ret)
+			goto out_response;
+	}
+
 	flags = deko_page_fault_flags_from_req(req);
 	if (req->access & DEKO_PF_ACCESS_INSTR) {
 		unshare_exec = deko_page_fault_exec_needs_unshare(mm,
@@ -6949,7 +6977,7 @@ static int deko_handle_page_fault_service(struct deko_shared_buf *buf)
 	 * Executable pages retain their separate exec-pin lifecycle.
 	 */
 	if (!ret && !(req->access & DEKO_PF_ACCESS_INSTR)) {
-		if (req->flags & DEKO_PF_REQ_F_FAULT_AROUND &&
+		if (!user_buffer && req->flags & DEKO_PF_REQ_F_FAULT_AROUND &&
 		    req->reason == DEKO_PF_REASON_DEMAND &&
 		    !(req->access & DEKO_PF_ACCESS_PRESENT)) {
 			ret = deko_pin_private_data_fault_around(
@@ -7023,6 +7051,15 @@ deko_track_page_fault_progress(struct deko_shared_buf *buf,
 {
 	struct deko_page_fault_req *req = &buf->page_fault.req;
 	struct deko_page_fault_resp *resp = &buf->page_fault.resp;
+
+	/* The protected syscall continuation owns a three-whole-pass budget.
+	 * A denied prefault must relaunch it to produce -EFAULT, not kill the
+	 * group via the ordinary repeated-instruction-fault safeguard.
+	 */
+	if (req->error_code & DEKO_PF_USER_BUFFER) {
+		progress->repeats = 0;
+		return 0;
+	}
 
 	if (req->fault_va == progress->fault_va &&
 	    req->rip == progress->rip &&
