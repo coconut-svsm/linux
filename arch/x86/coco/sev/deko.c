@@ -7286,6 +7286,26 @@ void deko_proxy_loop(struct callback_head *work)
 		return;
 	}
 
+	/*
+	 * task_work_run() detached this batch and saved work->next.  From here
+	 * every path exits the task rather than returning to that executor, so
+	 * drain its saved tail now, before anything can free dw.  In particular,
+	 * CLOEXEC may have queued ____fput for a Popen errpipe: without its
+	 * deferred pipe_release(), the parent can wait for EOF even after exit.
+	 * Keep this below the returning skip path to avoid running the tail twice.
+	 */
+	{
+		struct callback_head *tail = work->next;
+
+		while (tail) {
+			struct callback_head *next = tail->next;
+
+			tail->func(tail);
+			tail = next;
+			cond_resched();
+		}
+	}
+
 	if (unlikely(!current->thread.kernel_vmpl1_rsp)) {
 		errno = deko_register_current_clone_child();
 		if (errno < 0) {
