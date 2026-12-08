@@ -208,6 +208,8 @@ extern char __per_cpu_start[];
 #define DEKO_RING_CLAIM_SPIN_BUDGET_NS (10ULL * NSEC_PER_USEC)
 #define DEKO_RING_EPOLL_NOTIFICATION_WAIT_MS 1
 #define DEKO_RING_POLLER_RESCHED_INTERVAL 1024
+#define DEKO_RING_POLLER_IDLE_GRACE_US 50ULL
+#define DEKO_RING_POLLER_PARK_RECHECK_MS 100U
 #define DEKO_DOMAIN_BITS 8
 #define DEKO_PIN_PREFAULT_MAX_RETRIES 3
 #define DEKO_EXEC_RANGE_MAX_PAGES 16384UL
@@ -4838,8 +4840,8 @@ static int deko_syscall_ring_poller_main(void *data)
 	struct deko_ring_poller *poller = data;
 	struct deko_syscall_ring *ring = poller->ring;
 	struct deko_ring_msi_control *msi;
-	u64 idle_since = rdtsc_ordered();
-	u64 msi_last_work = idle_since;
+	u64 idle_episode_start = 0;
+	u64 msi_last_work = rdtsc_ordered();
 	u64 msi_spin_cycles = (u64)tsc_khz * READ_ONCE(deko_ring_msi_spin_us) / 1000;
 	unsigned int resched_ticks = 0;
 	char comm[TASK_COMM_LEN] = {};
@@ -4924,7 +4926,7 @@ static int deko_syscall_ring_poller_main(void *data)
 #ifdef DEKO_POLLER_METRICS
 			metrics_iterations_with_work++;
 #endif
-			idle_since = now;
+			idle_episode_start = 0;
 			resched_ticks++;
 			if ((resched_ticks &
 			     (DEKO_RING_POLLER_RESCHED_INTERVAL - 1)) == 0)
@@ -5009,6 +5011,8 @@ static int deko_syscall_ring_poller_main(void *data)
 			unsigned int sleep_us =
 				READ_ONCE(deko_ring_poller_active_sleep_us);
 
+			idle_episode_start = 0;
+
 			/*
 			 * The protected producer cannot wake this VMPL2 task without
 			 * taking the transition that the asynchronous ring avoids.  A
@@ -5034,26 +5038,55 @@ static int deko_syscall_ring_poller_main(void *data)
 			continue;
 		}
 
-		if (READ_ONCE(deko_ring_poller_idle_cycles) &&
-		    now >= idle_since &&
-		    now - idle_since > READ_ONCE(deko_ring_poller_idle_cycles)) {
+		/*
+		 * The producer is IDLE: VMPL0 cleared the hint before a real owner
+		 * fallback, so the owner is inside a Linux scheduling boundary and
+		 * publishes no new entry until it re-arms ACTIVE.  Every re-arm (the
+		 * lazy start and each VMPL1 relaunch) also wakes this worker.  An
+		 * owner blocked in a long external wait (a socket read, a futex)
+		 * must therefore cost no CPU here, whatever the tuning.  Spin only
+		 * for a short grace window from the start of this IDLE episode, so a
+		 * quick fallback finds the worker hot, then park until the owner
+		 * re-arms or the worker is stopped.  deko_ring_poller_idle_cycles
+		 * sets the window (0 selects DEKO_RING_POLLER_IDLE_GRACE_US) and
+		 * deko_ring_poller_sleep_ms how often a parked worker rechecks (0
+		 * selects DEKO_RING_POLLER_PARK_RECHECK_MS).  Spinning for the whole
+		 * episode used to burn the CPU this worker is pinned to, which under
+		 * affinity=next is another application's CPU.
+		 */
+		{
+			u64 grace = READ_ONCE(deko_ring_poller_idle_cycles);
 			unsigned int sleep_ms =
 				READ_ONCE(deko_ring_poller_sleep_ms);
 			int work_seq;
 
-			if (!sleep_ms) {
+			if (!grace)
+				grace = div_u64((u64)tsc_khz *
+						DEKO_RING_POLLER_IDLE_GRACE_US,
+						1000);
+			if (!idle_episode_start)
+				idle_episode_start = now;
+			if (now >= idle_episode_start &&
+			    now - idle_episode_start <= grace) {
 				cpu_relax();
-				cond_resched();
+				resched_ticks++;
+				if ((resched_ticks &
+				     (DEKO_RING_POLLER_RESCHED_INTERVAL - 1)) == 0)
+					cond_resched();
 				continue;
 			}
 
+			if (!sleep_ms)
+				sleep_ms = DEKO_RING_POLLER_PARK_RECHECK_MS;
 			work_seq = atomic_read(&poller->work_seq);
 			WRITE_ONCE(ring->poller_state, DEKO_POLLER_ASLEEP);
 			smp_mb();
 			if (atomic_read(&poller->work_seq) != work_seq ||
+			    READ_ONCE(ring->producer_state) ==
+				    DEKO_RING_PRODUCER_ACTIVE ||
 			    deko_syscall_ring_has_poller_wake_work(ring)) {
 				WRITE_ONCE(ring->poller_state, DEKO_POLLER_AWAKE);
-				idle_since = rdtsc_ordered();
+				idle_episode_start = 0;
 				continue;
 			}
 			wait_event_interruptible_timeout(
@@ -5061,15 +5094,7 @@ static int deko_syscall_ring_poller_main(void *data)
 				atomic_read(&poller->work_seq) != work_seq ||
 					READ_ONCE(poller->stop),
 				msecs_to_jiffies(sleep_ms));
-			idle_since = rdtsc_ordered();
-			continue;
 		}
-
-		cpu_relax();
-		resched_ticks++;
-		if ((resched_ticks &
-		     (DEKO_RING_POLLER_RESCHED_INTERVAL - 1)) == 0)
-			cond_resched();
 	}
 
 #ifdef DEKO_POLLER_METRICS
