@@ -4332,6 +4332,13 @@ static int sev_snp_ap_creation(struct kvm_vcpu *vcpu)
 	}
 	vmpl = array_index_nospec(vmpl, SVM_SEV_VMPL_MAX);
 
+	/* Validate that the APIC ID exists on plane 0 */
+	if (!kvm_get_vcpu_by_id(vcpu->kvm, apic_id)) {
+		vcpu_unimpl(vcpu, "vmgexit: invalid AP APIC ID [%#x] from guest\n",
+			    apic_id);
+		return -EINVAL;
+	}
+
 	/* Obtain the target plane and vCPU */
 	target_plane = vcpu->kvm->planes[vmpl];
 	if (target_plane) {
