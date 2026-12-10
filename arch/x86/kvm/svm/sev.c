@@ -4342,7 +4342,7 @@ static int sev_snp_ap_creation(struct kvm_vcpu *vcpu)
 	/* Obtain the target plane and vCPU */
 	target_plane = vcpu->kvm->planes[vmpl];
 	if (target_plane) {
-		target_vcpu = plane_get_vcpu(target_plane, apic_id);
+		target_vcpu = plane_get_vcpu_by_id(target_plane, apic_id);
 	} else {
 		target_vcpu = NULL;
 	}
