@@ -237,7 +237,9 @@ static void kvm_make_vcpu_request(struct kvm_vcpu *vcpu, unsigned int req,
 	 * finalized. See kvm_vcpu_kick() for more details on handling requests.
 	 */
 	if (kvm_request_needs_ipi(vcpu, req)) {
-		cpu = READ_ONCE(vcpu->cpu);
+		struct kvm_vcpu *loaded = READ_ONCE(vcpu->common->loaded_vcpu);
+
+		cpu = loaded ? READ_ONCE(loaded->cpu) : -1;
 		if (cpu != -1 && cpu != current_cpu)
 			__cpumask_set_cpu(cpu, tmp);
 	}
@@ -4032,7 +4034,9 @@ void __kvm_vcpu_kick(struct kvm_vcpu *vcpu, bool wait)
 	 * vCPU also requires it to leave IN_GUEST_MODE.
 	 */
 	if (kvm_arch_vcpu_should_kick(vcpu)) {
-		cpu = READ_ONCE(vcpu->cpu);
+		struct kvm_vcpu *loaded = READ_ONCE(vcpu->common->loaded_vcpu);
+
+		cpu = loaded ? READ_ONCE(loaded->cpu) : -1;
 		if (cpu != me && (unsigned int)cpu < nr_cpu_ids && cpu_online(cpu)) {
 			/*
 			 * Use a reschedule IPI to kick the vCPU if the caller
@@ -4446,6 +4450,13 @@ unlock_vcpu_destroy:
 	kvm_arch_vcpu_destroy(vcpu);
 vcpu_free_common:
 	kvm_vcpu_common_destroy(vcpu);
+	/*
+	 * kvm_arch_vcpu_create() may have temporarily stored vcpu in
+	 * common->loaded_vcpu via vcpu_load().  Wait for any lockless
+	 * get_cpu() / preempt_disable() readers before freeing vcpu.
+	 */
+	if (plane->level > 0)
+		synchronize_rcu();
 vcpu_free:
 	kmem_cache_free(kvm_vcpu_cache, vcpu);
 
