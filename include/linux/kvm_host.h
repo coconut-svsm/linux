@@ -335,9 +335,6 @@ struct kvm_vcpu_common {
 
 	int vcpu_idx; /* index into kvm->planes[]->vcpu_array */
 
-	/* Currently active VCPU */
-	struct kvm_vcpu *current_vcpu;
-
 	struct kvm_vcpu *vcpus[KVM_MAX_PLANES];
 
 	/* Locks */
@@ -353,6 +350,11 @@ struct kvm_vcpu_common {
 
 	int mode;
 	u64 requests;
+
+	/* Plane VCPU currently loaded via vcpu_load() */
+	struct kvm_vcpu *loaded_vcpu;
+	/* Plane VCPU selected for KVM_RUN */
+	struct kvm_vcpu *kvm_run_vcpu;
 
 	struct pid *pid;
 	rwlock_t pid_lock;

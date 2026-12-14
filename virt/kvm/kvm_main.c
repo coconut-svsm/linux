@@ -165,6 +165,7 @@ void vcpu_load(struct kvm_vcpu *vcpu)
 {
 	int cpu = get_cpu();
 
+	WRITE_ONCE(vcpu->common->loaded_vcpu, vcpu);
 	__this_cpu_write(kvm_running_vcpu, vcpu->common);
 	preempt_notifier_register(&vcpu->common->preempt_notifier);
 	kvm_arch_vcpu_load(vcpu, cpu);
@@ -178,6 +179,7 @@ void vcpu_put(struct kvm_vcpu *vcpu)
 	kvm_arch_vcpu_put(vcpu);
 	preempt_notifier_unregister(&vcpu->common->preempt_notifier);
 	__this_cpu_write(kvm_running_vcpu, NULL);
+	WRITE_ONCE(vcpu->common->loaded_vcpu, NULL);
 	preempt_enable();
 }
 EXPORT_SYMBOL_FOR_KVM_INTERNAL(vcpu_put);
@@ -482,7 +484,7 @@ static int kvm_vcpu_init_common(struct kvm_vcpu *vcpu, struct kvm *kvm, unsigned
 #endif
 
 	common->kvm = kvm;
-	common->current_vcpu = vcpu;
+	common->kvm_run_vcpu = vcpu;
 
 	common->pid = NULL;
 	rwlock_init(&common->pid_lock);
@@ -5024,7 +5026,7 @@ struct kvm_vcpu *kvm_vcpu_select_plane(struct kvm_vcpu *vcpu, bool set)
 	}
 
 	if (set)
-		common->current_vcpu = ret;
+		common->kvm_run_vcpu = ret;
 
 	common->plane_switch = false;
 
@@ -6728,7 +6730,7 @@ static void kvm_sched_in(struct preempt_notifier *pn, int cpu)
 	WRITE_ONCE(common->ready, false);
 
 	__this_cpu_write(kvm_running_vcpu, common);
-	kvm_arch_vcpu_load(common->current_vcpu, cpu);
+	kvm_arch_vcpu_load(common->loaded_vcpu, cpu);
 
 	WRITE_ONCE(common->scheduled_out, false);
 }
@@ -6744,7 +6746,7 @@ static void kvm_sched_out(struct preempt_notifier *pn,
 		WRITE_ONCE(common->preempted, true);
 		WRITE_ONCE(common->ready, true);
 	}
-	kvm_arch_vcpu_put(common->current_vcpu);
+	kvm_arch_vcpu_put(common->loaded_vcpu);
 	__this_cpu_write(kvm_running_vcpu, NULL);
 }
 
@@ -6767,7 +6769,7 @@ struct kvm_vcpu *kvm_get_running_vcpu(void)
 	preempt_enable();
 
 	if (common)
-		vcpu = common->current_vcpu;
+		vcpu = common->loaded_vcpu;
 
 	return vcpu;
 }

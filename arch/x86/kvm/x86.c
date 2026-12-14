@@ -12206,7 +12206,7 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu_plane0)
 		struct kvm_vcpu *last_vcpu, *vcpu;
 		bool activate;
 
-		last_vcpu = common->current_vcpu;
+		last_vcpu = common->kvm_run_vcpu;
 
 		/*
 		 * Is there still work to do for the old plane before the new can run?
