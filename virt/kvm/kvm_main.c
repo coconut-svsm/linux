@@ -165,6 +165,7 @@ void vcpu_load(struct kvm_vcpu *vcpu)
 {
 	int cpu = get_cpu();
 
+	WRITE_ONCE(vcpu->common->loaded_vcpu, vcpu);
 	__this_cpu_write(kvm_running_vcpu, vcpu->common);
 	preempt_notifier_register(&vcpu->common->preempt_notifier);
 	kvm_arch_vcpu_load(vcpu, cpu);
@@ -178,6 +179,7 @@ void vcpu_put(struct kvm_vcpu *vcpu)
 	kvm_arch_vcpu_put(vcpu);
 	preempt_notifier_unregister(&vcpu->common->preempt_notifier);
 	__this_cpu_write(kvm_running_vcpu, NULL);
+	WRITE_ONCE(vcpu->common->loaded_vcpu, NULL);
 	preempt_enable();
 }
 EXPORT_SYMBOL_FOR_KVM_INTERNAL(vcpu_put);
@@ -235,7 +237,9 @@ static void kvm_make_vcpu_request(struct kvm_vcpu *vcpu, unsigned int req,
 	 * finalized. See kvm_vcpu_kick() for more details on handling requests.
 	 */
 	if (kvm_request_needs_ipi(vcpu, req)) {
-		cpu = READ_ONCE(vcpu->cpu);
+		struct kvm_vcpu *loaded = READ_ONCE(vcpu->common->loaded_vcpu);
+
+		cpu = loaded ? READ_ONCE(loaded->cpu) : -1;
 		if (cpu != -1 && cpu != current_cpu)
 			__cpumask_set_cpu(cpu, tmp);
 	}
@@ -482,7 +486,7 @@ static int kvm_vcpu_init_common(struct kvm_vcpu *vcpu, struct kvm *kvm, unsigned
 #endif
 
 	common->kvm = kvm;
-	common->current_vcpu = vcpu;
+	common->kvm_run_vcpu = vcpu;
 
 	common->pid = NULL;
 	rwlock_init(&common->pid_lock);
@@ -4030,7 +4034,9 @@ void __kvm_vcpu_kick(struct kvm_vcpu *vcpu, bool wait)
 	 * vCPU also requires it to leave IN_GUEST_MODE.
 	 */
 	if (kvm_arch_vcpu_should_kick(vcpu)) {
-		cpu = READ_ONCE(vcpu->cpu);
+		struct kvm_vcpu *loaded = READ_ONCE(vcpu->common->loaded_vcpu);
+
+		cpu = loaded ? READ_ONCE(loaded->cpu) : -1;
 		if (cpu != me && (unsigned int)cpu < nr_cpu_ids && cpu_online(cpu)) {
 			/*
 			 * Use a reschedule IPI to kick the vCPU if the caller
@@ -4444,6 +4450,13 @@ unlock_vcpu_destroy:
 	kvm_arch_vcpu_destroy(vcpu);
 vcpu_free_common:
 	kvm_vcpu_common_destroy(vcpu);
+	/*
+	 * kvm_arch_vcpu_create() may have temporarily stored vcpu in
+	 * common->loaded_vcpu via vcpu_load().  Wait for any lockless
+	 * get_cpu() / preempt_disable() readers before freeing vcpu.
+	 */
+	if (plane->level > 0)
+		synchronize_rcu();
 vcpu_free:
 	kmem_cache_free(kvm_vcpu_cache, vcpu);
 
@@ -5024,7 +5037,7 @@ struct kvm_vcpu *kvm_vcpu_select_plane(struct kvm_vcpu *vcpu, bool set)
 	}
 
 	if (set)
-		common->current_vcpu = ret;
+		common->kvm_run_vcpu = ret;
 
 	common->plane_switch = false;
 
@@ -6728,7 +6741,7 @@ static void kvm_sched_in(struct preempt_notifier *pn, int cpu)
 	WRITE_ONCE(common->ready, false);
 
 	__this_cpu_write(kvm_running_vcpu, common);
-	kvm_arch_vcpu_load(common->current_vcpu, cpu);
+	kvm_arch_vcpu_load(common->loaded_vcpu, cpu);
 
 	WRITE_ONCE(common->scheduled_out, false);
 }
@@ -6744,7 +6757,7 @@ static void kvm_sched_out(struct preempt_notifier *pn,
 		WRITE_ONCE(common->preempted, true);
 		WRITE_ONCE(common->ready, true);
 	}
-	kvm_arch_vcpu_put(common->current_vcpu);
+	kvm_arch_vcpu_put(common->loaded_vcpu);
 	__this_cpu_write(kvm_running_vcpu, NULL);
 }
 
@@ -6767,7 +6780,7 @@ struct kvm_vcpu *kvm_get_running_vcpu(void)
 	preempt_enable();
 
 	if (common)
-		vcpu = common->current_vcpu;
+		vcpu = common->loaded_vcpu;
 
 	return vcpu;
 }
